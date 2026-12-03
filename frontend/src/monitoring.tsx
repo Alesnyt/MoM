@@ -3,7 +3,7 @@ import { downloadDiagnostics, getDiagnostics, getMonitoring } from "./api";
 import { formatBytes, formatClock, formatDate } from "./format";
 import { stepLabel } from "./meeting";
 import { startPolling } from "./poll";
-import type { DiagnosticsPeriod, DiagnosticsSummary, MonitoringSnapshot } from "./types";
+import type { DiagnosticsPeriod, DiagnosticsSummary, LlmDiagnosticIssue, MonitoringSnapshot } from "./types";
 
 const REFRESH_MS = 5000;
 const number = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
@@ -37,6 +37,62 @@ const runStatusLabels: Record<string, string> = {
   running: "В работе", done: "Готово", review: "Готово к разметке", uploaded: "Загружено",
   error: "Ошибка", interrupted: "Прервано", stopped: "Остановлено", cancelled: "Отменено",
 };
+
+const llmReasons: Record<string, string> = {
+  input_budget_rejected: "Превышен лимит входа",
+  context_budget_rejected: "Превышено общее окно",
+  output_budget_rejected: "Отклонён лимит ответа",
+  generation_truncated: "Обрезана генерация",
+  payload_too_large: "Превышен размер HTTP-запроса",
+  rate_limited: "Ограничение частоты или квоты",
+  authentication_rejected: "Ошибка авторизации API",
+  provider_server_error: "Ошибка сервера модели",
+  transport_timeout: "Тайм-аут",
+  transport_connection: "Ошибка соединения",
+  model_unavailable: "Модель недоступна",
+  content_filter: "Фильтр провайдера",
+  explicit_refusal: "Отказ модели",
+  unsupported_json_format: "JSON-режим не поддерживается",
+  unsupported_parameter: "Параметр не поддерживается",
+  empty_choices: "Нет вариантов ответа",
+  empty_content: "Пустой ответ",
+  unexpected_finish: "Неожиданное завершение",
+  local_input_budget_exceeded: "Локальный расчёт: не помещается вход",
+  local_review_budget_exceeded: "Локальный расчёт: не помещается сверка",
+  http_rejected: "HTTP-отказ, причина не уточнена",
+  provider_error: "Ошибка в ответе провайдера",
+};
+const validationReasons: Record<string, string> = {
+  invalid_json: "Ответ не прошёл разбор JSON",
+  invalid_schema: "Ответ не соответствует схеме",
+  invalid_evidence: "Некорректные ссылки или цитаты",
+  quality_unresolved: "Глобальная сверка не завершена",
+  review_incomplete: "Неполная сверка решений",
+  invalid_result: "Результат не прошёл проверку",
+};
+
+function LlmIssue({ issue }: { issue: LlmDiagnosticIssue }) {
+  const reason = issue.event === "validation"
+    ? validationReasons[issue.validation_code ?? ""] ?? "Ошибка проверки ответа"
+    : llmReasons[issue.failure_reason ?? ""] ?? "Причина не уточнена";
+  const input = issue.prompt_tokens ?? issue.provider_input_tokens ?? issue.estimated_input_tokens;
+  const inputSource = issue.prompt_tokens != null ? "API" : issue.provider_input_tokens != null ? "ошибка API" : "оценка";
+  const output = issue.completion_tokens;
+  const cap = issue.max_tokens ?? issue.provider_requested_output_tokens;
+  const window = issue.provider_context_tokens ?? issue.configured_context_tokens;
+  const details = [
+    input != null ? `Вход: ${number.format(input)} (${inputSource})` : "Вход: неизвестно",
+    output != null ? `Выход: ${number.format(output)}${cap != null ? " / " + number.format(cap) : ""}`
+      : cap != null ? `Резерв ответа: ${number.format(cap)}` : "Выход: неизвестно",
+    window != null ? `Окно: ${number.format(window)} (${issue.provider_context_tokens != null ? "API" : "настройка"})` : "",
+    issue.provider_max_output_tokens != null ? `Максимум ответа API: ${number.format(issue.provider_max_output_tokens)}` : "",
+    issue.http_status != null ? `HTTP ${issue.http_status}` : "",
+  ].filter(Boolean);
+  return <div>
+    <strong>{reason}</strong>
+    <div className="progress-hint">{details.join(" · ")}</div>
+  </div>;
+}
 
 function Metric({ label, value, detail }: { label: string; value: string | number; detail: string }) {
   return (
@@ -176,16 +232,23 @@ function DiagnosticsPanel() {
         </details>}
         {summary.recent_runs.length > 0 && <details className="diagnostics-details">
           <summary>Последние запуски</summary>
-          <p className="progress-hint">Обозначения встреч обезличены. Память относится ко всему MoM, включая параллельные обработки.</p>
+          <p className="progress-hint">Обозначения встреч обезличены. Память относится ко всему MoM, включая параллельные обработки.
+            Последние ошибки LLM показаны даже у восстановленных запусков; полный журнал токенов и повторов доступен в JSON.</p>
           <div className="audit-table-scroll" tabIndex={0} role="region" aria-label="Последние запуски диагностики">
             <table className="monitor-jobs" aria-label="История обработок">
               <thead><tr><th scope="col">Начало</th><th scope="col">Встреча</th><th scope="col">Обработка</th><th scope="col">Результат</th>
-                <th scope="col">Время</th><th scope="col">Запросов LLM</th><th scope="col">Пик памяти MoM</th></tr></thead>
+                <th scope="col">Время</th><th scope="col">Запросов LLM</th><th scope="col">Последние сбои LLM</th><th scope="col">Пик памяти MoM</th></tr></thead>
               <tbody>{summary.recent_runs.map((run) => <tr key={run.run}>
                 <td><time dateTime={run.started_at}>{formatDate(run.started_at)}</time></td>
                 <td>{run.meeting}</td><td>{runPhaseLabels[run.phase] ?? "Обработка"}</td><td>{runStatusLabels[run.status] ?? "Неизвестно"}</td>
                 <td>{run.elapsed_seconds === null ? "—" : formatClock(run.elapsed_seconds)}</td>
-                <td>{run.llm_calls}</td><td>{run.peak_rss_bytes === null ? "—" : formatBytes(run.peak_rss_bytes)}</td>
+                <td>{run.llm_calls}</td>
+                <td>
+                  {run.last_llm_failure && <LlmIssue issue={run.last_llm_failure} />}
+                  {run.last_llm_event_failure && <LlmIssue issue={run.last_llm_event_failure} />}
+                  {!run.last_llm_failure && !run.last_llm_event_failure && "—"}
+                </td>
+                <td>{run.peak_rss_bytes === null ? "—" : formatBytes(run.peak_rss_bytes)}</td>
               </tr>)}</tbody>
             </table>
           </div>

@@ -144,6 +144,27 @@ export type MonitoringSnapshot = {
 
 export type DiagnosticsPeriod = 1 | 7 | 14;
 
+export type LlmDiagnosticIssue = {
+  phase?: string;
+  event?: string;
+  error_kind?: string;
+  failure_reason?: string;
+  failure_origin?: string;
+  limit_side?: string;
+  validation_code?: string;
+  call_seq?: number | null;
+  http_status?: number | null;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  max_tokens?: number | null;
+  configured_context_tokens?: number | null;
+  estimated_input_tokens?: number | null;
+  provider_input_tokens?: number | null;
+  provider_context_tokens?: number | null;
+  provider_requested_output_tokens?: number | null;
+  provider_max_output_tokens?: number | null;
+};
+
 export type DiagnosticsSummary = {
   available: boolean;
   days: number;
@@ -165,6 +186,10 @@ export type DiagnosticsSummary = {
     asr_rtf: number | null;
     llm_calls: number;
     peak_rss_bytes: number | null;
+    error_code?: string | null;
+    error_stage?: string | null;
+    last_llm_failure?: LlmDiagnosticIssue | null;
+    last_llm_event_failure?: LlmDiagnosticIssue | null;
   }[];
   error?: "storage_unavailable";
 };

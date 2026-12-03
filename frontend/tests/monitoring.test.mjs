@@ -57,3 +57,35 @@ test('admin opens on the live monitoring tab and polling stops when leaving', as
   assert.ok(await view.findByText(/Не удалось обновить мониторинг/));
   assert.equal(view.queryByRole('table'), null);
 });
+
+
+test('diagnostics shows provider refusal and token counts even after successful recovery', async () => {
+  const { MonitoringPanel } = loadSource('monitoring.tsx');
+  globalThis.fetch = async (url) => {
+    if (url === '/api/admin/monitoring') return new Response('', { status: 503 });
+    assert.equal(url, '/api/admin/diagnostics?days=7');
+    return Response.json({
+      available: true, days: 7, retention_days: 14, runs: 1, completed: 1,
+      interrupted: 0, errors: 0, active: 0, stages: {},
+      recent_runs: [{
+        run: 'run-001', meeting: 'meeting-001', phase: 'protocol', status: 'done',
+        started_at: '2026-11-09T13:00:00Z', elapsed_seconds: 60, audio_seconds: 300,
+        asr_rtf: null, llm_calls: 3, peak_rss_bytes: 1024 ** 3,
+        last_llm_failure: { failure_reason: 'generation_truncated', limit_side: 'output',
+          prompt_tokens: 32576, completion_tokens: 8192, max_tokens: 8192,
+          configured_context_tokens: 98304, http_status: 200 },
+        last_llm_event_failure: { event: 'validation', validation_code: 'invalid_json',
+          estimated_input_tokens: 42, max_tokens: 8192 },
+      }],
+    });
+  };
+  const view = render(React.createElement(MonitoringPanel));
+  const summary = await view.findByText('Последние запуски');
+  summary.closest('details').open = true;
+  const history = view.getByRole('table', { name: 'История обработок' });
+  assert.ok(within(history).getByText('Обрезана генерация'));
+  assert.ok(within(history).getByText('Ответ не прошёл разбор JSON'));
+  assert.ok(within(history).getByText(/Вход:.*API.*Выход:.*HTTP 200/));
+  assert.ok(within(history).getByText(/Вход: 42 \(оценка\)/));
+  assert.ok(within(history).getByText('Готово'));
+});
