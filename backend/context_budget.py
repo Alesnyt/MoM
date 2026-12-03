@@ -45,16 +45,6 @@ def output_tokens() -> int:
 
 
 def context_rejected(exc: Exception) -> bool:
-    body = getattr(exc, 'body', None)
-    code = getattr(exc, 'code', None)
-    if isinstance(body, dict):
-        error = body.get('error', body)
-        if isinstance(error, dict):
-            code = error.get('code', code)
-    if isinstance(code, str) and code in {'context_length_exceeded', 'max_context_length_exceeded'}:
-        return True
-    message = str(exc).lower()
-    return any(term in message for term in (
-        'maximum context length', 'context window exceeded', 'context length exceeded',
-        'input tokens exceed', 'too many input tokens',
-    ))
+    from .llm_failure import classify_exception
+
+    return classify_exception(exc)["error_kind"] == "context_limit"
