@@ -110,7 +110,7 @@ async def open_checkpoint(transcript: str, title: str | None, system_prompt: str
     try:
         generation = _digest([
             CACHE_VERSION, transcript, title, system_prompt, roster, budget, output_tokens,
-            config.PROTOCOL_CONTEXT_TOKENS, config.get_chat_model(), config.get_base_url(),
+            config.get_protocol_limits().context_tokens, config.get_chat_model(), config.get_base_url(),
             config.detect_provider(),
         ])
         cache = Checkpoint(meeting_id, generation)

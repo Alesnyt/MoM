@@ -330,8 +330,8 @@ def _settings() -> dict:
         "diarize_preload_max_bytes": config.DIARIZE_PRELOAD_MAX_BYTES,
         "diarize_max_speakers": config.DIARIZE_MAX_SPEAKERS,
         "diarize_cache_model": bool(config.DIARIZE_CACHE_MODEL),
-        "protocol_context_tokens": config.PROTOCOL_CONTEXT_TOKENS,
-        "protocol_output_tokens": min(config.PROTOCOL_OUTPUT_TOKENS, config.PROTOCOL_CONTEXT_TOKENS // 4),
+        "protocol_context_tokens": config.get_protocol_limits().context_tokens,
+        "protocol_output_tokens": config.get_protocol_limits().output_tokens,
         "exact_tokenizer": bool(config.PROTOCOL_TOKENIZER_PATH),
     }
     return result

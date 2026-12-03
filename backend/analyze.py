@@ -564,7 +564,7 @@ async def analyze_long_transcript(
     count = context_budget.token_counter()
     # All deductions and chunk/merge checks use the same token counter. Reserve
     # output plus chat framing, title wrappers, part numbers and JSON fallback.
-    context = config.PROTOCOL_CONTEXT_TOKENS
+    context = config.get_protocol_limits().context_tokens
     budget = (context - context_budget.output_tokens() - 256 - count(system_prompt)
               - count(title_hint or "")
               - max(count(_SOURCE_INSTRUCTIONS), count(_MERGE_INSTRUCTIONS)))
