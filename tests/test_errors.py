@@ -67,3 +67,10 @@ def test_email_body_source() -> None:
     body = email_body(meeting)
     assert "Саммари встречи: Стендап" in body
     assert "Коротко." in body
+
+
+def test_protocol_output_and_context_errors_are_actionable() -> None:
+    from backend.analyze import ProtocolContextLimit, ProtocolOutputLimit
+
+    assert "PROTOCOL_OUTPUT_TOKENS" in public_error(ProtocolOutputLimit())
+    assert "контекст" in public_error(ProtocolContextLimit())

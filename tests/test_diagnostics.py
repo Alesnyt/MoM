@@ -65,7 +65,8 @@ def test_no_sensitive_free_text_even_in_model_names_and_injected_storage(monkeyp
     # Revalidate the persisted format at export, including future/unknown keys.
     with sqlite3.connect(diag._path()) as conn:
         payload = json.loads(conn.execute("SELECT payload FROM runs").fetchone()[0])
-        payload.update(title=secret, transcript=secret, endpoint=secret, error=secret, app_version=secret)
+        payload.update(title=secret, transcript=secret, endpoint=secret, error=secret, app_version=secret,
+                       error_stage=secret, error_code=secret)
         payload["settings"].update(llm_family=secret, llm_model_ref=secret, token=secret, max_jobs=secret)
         payload["environment"].update(hostname=secret, os=secret, python=secret)
         payload["resources"] = [{"hostname": secret, "process_rss_bytes": 42, "host_swap_used_bytes": secret}]
@@ -77,6 +78,8 @@ def test_no_sensitive_free_text_even_in_model_names_and_injected_storage(monkeyp
         assert "corp.internal" not in json.dumps(data)
     report = diag.export_report()
     exported = report["runs"][0]
+    assert exported["error_stage"] == "unknown"
+    assert exported["error_code"] == "unknown"
     assert exported["settings"]["max_jobs"] is None
     assert exported["llm"][0]["input_chars"] is None
     assert exported["llm"][0]["finish_reason"] == "unknown"
@@ -152,6 +155,8 @@ def test_bounded_events_and_timeline_keep_total_counts_and_peaks(monkeypatch):
     assert exported["dropped"]["llm"] == 3
     assert exported["resource_sample_count"] == 17
     assert len(exported["resources"]) <= 4
+    assert exported["first_process_rss_bytes"] == 0
+    assert exported["last_process_rss_bytes"] == 3200
     assert exported["peak_process_rss_bytes"] == 3200
     assert exported["min_host_available_memory_bytes"] == 6800
     assert exported["peak_process_cpu_percent"] == 200
@@ -366,3 +371,23 @@ def test_cgroup_v1_and_absent_metrics(tmp_path, monkeypatch):
     assert values["cgroup_memory_current_bytes"] == 524288
     monkeypatch.setattr(diag, "CGROUP_ROOT", tmp_path / "absent")
     assert diag._cgroup() == {"cgroup_version": 0}
+
+
+def test_failure_category_and_api_asr_rtf_are_exported():
+    run = diag.begin_run("private", "audio", audio_seconds=100)
+    with diag.run_scope(run):
+        diag.record_stage("asr_cloud", 5)
+        diag.record_stage("transcript_validate", 0.1, "interrupted")
+        diag.record_failure("transcript_validate", "empty_transcript")
+        diag.record_failure("worker", "other")
+        diag.record_llm("protocol_part", {"max_tokens": 8192, "completion_tokens": 8192,
+            "finish_reason": "length", "outcome": "error", "error_kind": "output_limit",
+            "retry_reason": "output_split", "http_status": 200})
+    diag.finish_run(run, status="error")
+    result = diag.export_report()["runs"][0]
+    assert result["error_stage"] == "transcript_validate"
+    assert result["error_code"] == "empty_transcript"
+    assert result["asr_rtf"] == .05
+    assert result["llm"][0]["error_kind"] == "output_limit"
+    assert result["llm"][0]["retry_reason"] == "output_split"
+    assert result["llm"][0]["max_tokens"] == 8192

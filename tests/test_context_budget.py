@@ -172,3 +172,94 @@ def test_oversized_system_prompt_fails_before_provider_call(monkeypatch):
     monkeypatch.setattr(prompts, 'snapshot', lambda: {'protocol_prompt': 'x' * 4096})
     with pytest.raises(ValueError, match='локальный токенизатор'):
         asyncio.run(analyze.analyze_long_transcript(object(), 'Текст', None))
+
+
+def test_output_budget_is_configurable_and_respects_context(monkeypatch):
+    monkeypatch.setattr(config, 'PROTOCOL_CONTEXT_TOKENS', 98304)
+    monkeypatch.setattr(config, 'PROTOCOL_OUTPUT_TOKENS', 16384)
+    assert context_budget.output_tokens() == 16384
+    monkeypatch.setattr(config, 'PROTOCOL_CONTEXT_TOKENS', 4096)
+    assert context_budget.output_tokens() == 1024
+
+
+def test_output_limit_splits_only_failed_fragment_and_keeps_sources(monkeypatch):
+    monkeypatch.setattr(config, 'PROTOCOL_CONTEXT_TOKENS', 4096)
+    monkeypatch.setattr(prompts, 'snapshot', lambda: {'protocol_prompt': 'Return JSON'})
+    first = '[реплика 1] Анна: ' + 'А' * 1600 + '\n'
+    second = '[реплика 2] Борис: ' + 'Б' * 1600
+    calls = []
+
+    async def create(**kwargs):
+        body = kwargs['messages'][1]['content']
+        calls.append(body)
+        if analyze._MERGE_INSTRUCTIONS in body:
+            # Even syntactically valid but truncated JSON must never be used.
+            return response({'summary': 'TRUNCATED'}, 'length')
+        if first in body:
+            return response({'decisions': ['Запуск'], 'decision_sources': [{'decision': 'Запуск', 'turns': [1]}]})
+        if second in body:
+            return response({'summary': 'TRUNCATED'}, 'length')
+        assert '[реплика 2]' in body
+        return response({'action_items': [{'task': 'План', 'assignee': 'Борис', 'due': 'завтра', 'source_turns': [2]}]})
+
+    result = asyncio.run(analyze.analyze_long_transcript(client_for(create), first + second, None))
+    assert sum(first in body for body in calls) == 1
+    assert sum(second in body for body in calls) == 1
+    assert result['decisions'] == ['Запуск']
+    assert result['decision_sources'][0]['turns'] == [1]
+    assert result['action_items'][0]['source_turns'] == [2]
+    assert result['action_items'][0]['due'] == 'завтра'
+    assert 'TRUNCATED' not in json.dumps(result)
+
+
+def test_local_merge_preserves_duplicate_source_turns():
+    parts = [analyze.ProtocolResult.model_validate({
+        'decisions': ['Запуск' if n == 1 else 'запуск.'],
+        'decision_sources': [{'decision': 'Запуск' if n == 1 else 'запуск.', 'turns': [n]}],
+        'action_items': [{'task': 'План', 'assignee': 'Анна', 'source_turns': [n]}],
+    }).model_dump() for n in (1, 2)]
+    result = analyze._with_sources(analyze._merge_locally(parts), {1, 2})
+    assert result['decision_sources'] == [{'decision': 'Запуск', 'turns': [1, 2]}]
+    assert result['action_items'][0]['source_turns'] == [1, 2]
+    assert parts[0]['action_items'][0]['source_turns'] == [1]
+
+
+def test_output_recovery_is_bounded(monkeypatch):
+    monkeypatch.setattr(prompts, 'snapshot', lambda: {'protocol_prompt': 'Return JSON'})
+    calls = []
+
+    async def create(**kwargs):
+        calls.append(kwargs)
+        return response({'summary': 'TRUNCATED'}, 'length')
+
+    with pytest.raises(analyze.ProtocolOutputLimit):
+        asyncio.run(analyze.analyze_long_transcript(client_for(create), 'Я' * 10000, None))
+    assert len(calls) <= analyze.MAX_PROTOCOL_SPLIT_DEPTH + 1
+
+
+def test_incident_scale_long_transcript_recovers_at_part_and_merge(monkeypatch):
+    monkeypatch.setattr(config, 'PROTOCOL_CONTEXT_TOKENS', 98304)
+    monkeypatch.setattr(config, 'PROTOCOL_OUTPUT_TOKENS', 8192)
+    monkeypatch.setattr(prompts, 'snapshot', lambda: {'protocol_prompt': 'Return JSON'})
+    # Roughly the input character volume from the incident, no meeting data.
+    turns = [f'[реплика {n}] ' + 'Я' * 300 + '\n' for n in range(1, 401)]
+    calls = []
+
+    async def create(**kwargs):
+        import re
+        body = kwargs['messages'][1]['content']
+        calls.append(body)
+        assert kwargs['max_tokens'] == 8192
+        if analyze._MERGE_INSTRUCTIONS in body or len(body) > 50000:
+            return response({'summary': 'TRUNCATED'}, 'length')
+        ids = [int(n) for n in re.findall(r'\[реплика (\d+)\]', body)]
+        return response({'action_items': [
+            {'task': f'Task {n}', 'assignee': 'Owner', 'due': 'tomorrow', 'source_turns': [n]}
+            for n in ids
+        ]})
+
+    result = asyncio.run(analyze.analyze_long_transcript(client_for(create), ''.join(turns), None))
+    assert len(calls) > 3
+    assert {n for a in result['action_items'] for n in a['source_turns']} == set(range(1, 401))
+    assert len(result['action_items']) == 400
+    assert 'TRUNCATED' not in json.dumps(result)

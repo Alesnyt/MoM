@@ -95,6 +95,8 @@ async def _request(client, settings: dict, participants: list[dict], segments: l
         if not json_format_unsupported(exc):
             raise
         response = await llm_metrics.completion(client, phase="name_review", retry_reason="json_fallback", **kwargs)
+    if getattr(response.choices[0], "finish_reason", None) == "length":
+        raise ValueError("Модель исчерпала лимит ответа при проверке имён")
     raw = (response.choices[0].message.content or "").strip()
     if raw.startswith("```"):
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)

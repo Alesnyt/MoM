@@ -41,7 +41,7 @@ def token_counter() -> Callable[[str], int]:
 
 
 def output_tokens() -> int:
-    return min(8192, config.PROTOCOL_CONTEXT_TOKENS // 4)
+    return min(config.PROTOCOL_OUTPUT_TOKENS, config.PROTOCOL_CONTEXT_TOKENS // 4)
 
 
 def context_rejected(exc: Exception) -> bool:

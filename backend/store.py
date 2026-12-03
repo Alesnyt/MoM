@@ -86,6 +86,15 @@ def init_db() -> None:
         if "segments_json" not in columns:
             conn.execute("ALTER TABLE meetings ADD COLUMN segments_json TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_meetings_queue ON meetings(status, queued_at)")
+        # Private, bounded, per-meeting recovery data. No change to existing
+        # meeting rows or API payloads; older releases can ignore this table.
+        conn.execute("""CREATE TABLE IF NOT EXISTS protocol_checkpoints (
+            meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+            generation TEXT NOT NULL,
+            request_key TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            PRIMARY KEY(meeting_id, generation, request_key)
+        )""")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -323,11 +332,16 @@ def queue_reprocessing(meeting: dict, *, connection: sqlite3.Connection | None =
     fields = {} if keep else {"transcript": None, "transcript_segments": None, "language": None}
     if not manual:
         fields["result"] = None
-    update_meeting(
-        meeting["id"], connection=connection, **fields, status="queued", error=None,
-        status_message="Продолжаю с готовой расшифровки" if keep else "Повторная обработка в очереди",
-        progress=88 if keep else 0, queued_at=utc_now(),
-    )
+    with (connect() if connection is None else nullcontext(connection)) as conn:
+        # Explicit rebuild starts fresh. An error retry with the same saved
+        # transcript may reuse validated intermediate protocol results.
+        if not resume_transcript or not keep:
+            conn.execute("DELETE FROM protocol_checkpoints WHERE meeting_id=?", (meeting["id"],))
+        update_meeting(
+            meeting["id"], connection=conn, **fields, status="queued", error=None,
+            status_message="Продолжаю с готовой расшифровки" if keep else "Повторная обработка в очереди",
+            progress=88 if keep else 0, queued_at=utc_now(),
+        )
 
 
 def finish_processing_error(meeting_id: str, *, status_message: str, error: str,
@@ -380,7 +394,10 @@ def queue_review_protocol(meeting_id: str, *, connection: sqlite3.Connection | N
                WHERE id=? AND status='review'""",
             (utc_now(), meeting_id),
         )
-        return cursor.rowcount == 1
+        if cursor.rowcount == 1:
+            conn.execute("DELETE FROM protocol_checkpoints WHERE meeting_id=?", (meeting_id,))
+            return True
+        return False
 
 
 _MAIL_PENDING = """CASE WHEN meetings.status = 'done' THEN EXISTS(SELECT 1 FROM protocol_mail
