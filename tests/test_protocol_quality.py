@@ -6,9 +6,12 @@ import pytest
 
 from backend import analyze, config, context_budget, prompts, protocol_quality
 from tests.protocol_quality_fixtures import is_review, quality_response
+from tests.protocol_schema_fixtures import complete_protocol
 
 
 def response(data, finish="stop"):
+    if "status" not in data:
+        data = complete_protocol(data)
     return SimpleNamespace(choices=[SimpleNamespace(finish_reason=finish,
         message=SimpleNamespace(content=json.dumps(data)))])
 
@@ -73,15 +76,17 @@ def test_later_decision_and_owner_replace_old_items_without_reintroducing_them()
         body = kwargs["messages"][1]["content"]
         calls.append(body)
         assert sum(context_budget.estimate_tokens(m["content"]) for m in kwargs["messages"]) + kwargs["max_tokens"] + 64 <= 8192
+        if protocol_quality.VERIFY_MARKER in body:
+            return response(quality_response(body))
         if is_review(body):
             payload = json.loads(body.split("\nДАННЫЕ JSON:\n", 1)[1])
             ids = {item["text"] + "|" + str(item.get("assignee")): item["id"] for item in payload["candidates"]}
             assert any(event["quote"] == new for part in payload["chronology"] for event in part["revision_events"])
             return response(quality_response(body, summary="Запуск перенесён на март; план готовит Анна.", superseded=[
                 {"id": ids["Январь|None"], "kind": "replaced", "replacement_id": ids["Март|None"],
-                 "later_turn": 3, "later_quote": new},
+                 "earlier_quote": old, "later_turn": 3, "later_quote": new},
                 {"id": ids["Подготовить план|Борис"], "kind": "replaced", "replacement_id": ids["Подготовить план|Анна"],
-                 "later_turn": 4, "later_quote": new_task},
+                 "earlier_quote": first_task, "later_turn": 4, "later_quote": new_task},
             ]))
         primary = body.split("ОСНОВНОЙ текст:\n", 1)[-1]
         if "[реплика 1]" in primary:
@@ -93,7 +98,7 @@ def test_later_decision_and_owner_replace_old_items_without_reintroducing_them()
             "revision_events": [{"turn": 3, "quote": new}, {"turn": 4, "quote": new_task}]})
 
     result = run(create, text)
-    assert len(calls) == 3
+    assert len(calls) == 5
     assert result["decisions"] == ["Март"]
     assert result["decision_sources"] == [{"decision": "Март", "turns": [3]}]
     assert len(result["action_items"]) == 1
@@ -108,7 +113,7 @@ def test_reviewer_cannot_silently_remove_a_candidate(change):
     ledger = [{"id": "D1", "type": "decision", "text": "Январь", "turns": [1]},
               {"id": "D2", "type": "decision", "text": "Март", "turns": [2]}]
     text = "[реплика 1] Утвердили январь.\n[реплика 2] Утвердили март вместо января."
-    data = {"status": "complete", "reviewed_count": 2, "reviewed_ids": ["D1", "D2"], "superseded": [{
+    data = {"status": "complete", "reviewed_count": 2, "reviewed_ids": ["D1", "D2"], "additions": [], "superseded": [{
         "id": "D1", "kind": "replaced", "replacement_id": "D2", "later_turn": 2,
         "later_quote": "Утвердили март вместо января.",
     }]}
@@ -152,7 +157,7 @@ def test_unverified_revision_event_is_not_accepted():
 def test_plain_text_requires_actual_order_for_supersession():
     ledger = [{"id": "D1", "type": "decision", "text": "Январь", "turns": []}]
     original = "Утвердили запуск в январе.\nПозже отменили запуск."
-    data = {"status": "complete", "reviewed_count": 1, "reviewed_ids": ["D1"], "superseded": [{
+    data = {"status": "complete", "reviewed_count": 1, "reviewed_ids": ["D1"], "additions": [], "superseded": [{
         "id": "D1", "kind": "cancelled", "earlier_quote": "Утвердили запуск в январе.",
         "later_quote": "Позже отменили запуск.",
     }]}

@@ -285,8 +285,13 @@ async def _process_meeting(meeting_id: str) -> None:
     if not meeting:
         log.warning("Встреча не найдена")
         return
+    asr_model = config.get_asr_model()
+    resume = has_saved_transcript(meeting)
+    # Local ASR and the independent speech API do not use the LLM connection.
+    # Require that connection only for protocol generation or shared-provider ASR.
+    needs_client = resume or not (config.is_local_asr(asr_model) or asr_model == config.REMOTE_ASR)
     api_key = config.get_api_key()
-    if not api_key:
+    if needs_client and not api_key:
         _note_failure("setup", "missing_key")
         await run_sync(store.finish_processing_error,
             meeting_id,
@@ -295,16 +300,14 @@ async def _process_meeting(meeting_id: str) -> None:
         )
         return
 
-    asr_model = config.get_asr_model()
     with stage_timer("context_load"):
         context = await run_sync(corporate_context.for_meeting, meeting)
     calendar_context = meeting.get("calendar_context")
     calendar_hint = calendar_service.search_text(calendar_context)
     use_wav = config.is_local_asr(asr_model) or asr_model == config.REMOTE_ASR
     audio_path = AUDIO_DIR / f"{meeting_id}{'.wav' if use_wav else '.mp3'}"
-    client = make_client(api_key)
+    client = make_client(api_key) if needs_client else None
     progress = _Progress(meeting_id)
-    resume = has_saved_transcript(meeting)
     step = "setup"
     log.info("старт file=%s resume=%s", meeting.get("filename") or "", resume)
 

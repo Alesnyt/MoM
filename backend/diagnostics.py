@@ -64,7 +64,7 @@ ERROR_CODES = frozenset({
     "payload_limit", "model_unavailable", "model_refusal", "unsupported_parameter",
     "empty_response", "unexpected_finish",
 })
-PHASES = frozenset({"audio", "protocol", "upload"})
+PHASES = frozenset({"audio", "protocol", "upload", "proofread", "term_discovery"})
 STATUSES = frozenset({"running", "review", "done", "error", "cancelled", "interrupted", "uploaded", "unknown"})
 LLM_PHASES = llm_schema.PHASES
 LLM_NUMBERS = llm_schema.NUMBERS

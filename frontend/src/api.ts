@@ -475,8 +475,11 @@ export async function restartMeeting(id: string): Promise<Meeting> {
   return response.json();
 }
 
-export async function retryMeeting(id: string, revision?: string): Promise<Meeting> {
-  const query = revision ? `?revision=${encodeURIComponent(revision)}` : "";
+export async function retryMeeting(id: string, revision?: string, mode: "auto" | "protocol" | "asr" = "auto"): Promise<Meeting> {
+  const params = new URLSearchParams();
+  if (revision) params.set("revision", revision);
+  if (mode !== "auto") params.set("mode", mode);
+  const query = params.size ? `?${params}` : "";
   const response = await apiRequest(`/api/meetings/${id}/retry${query}`, { method: "POST", credentials: "include" });
   return response.json();
 }

@@ -12,9 +12,12 @@ from openai import _base_client
 httpx = getattr(_base_client, "httpx", None) or _base_client.httpx2
 
 from backend import analyze, config, diagnostics, llm_metrics, name_review, prompts
+from tests.protocol_schema_fixtures import complete_protocol
 
 
-def response(*, usage=None, finish="stop", content='{"title":"Meeting","summary":"Done","mentions":[]}'):
+def response(*, usage=None, finish="stop", content=None):
+    if content is None:
+        content = json.dumps(complete_protocol({"title": "Meeting", "summary": "Done", "mentions": []}))
     return SimpleNamespace(usage=usage, choices=[SimpleNamespace(
         finish_reason=finish, message=SimpleNamespace(content=content),
     )])
@@ -130,12 +133,14 @@ def test_protocol_parts_and_merge_are_identified_without_changing_chunking(obser
 
     async def create(**kwargs):
         body = kwargs["messages"][1]["content"]
-        result = quality_response(body) if is_review(body) else {"summary": "Done", "revision_events": []}
+        result = quality_response(body) if is_review(body) else complete_protocol({"summary": "Done", "revision_events": []})
         return response(content=json.dumps(result))
 
     client = client_for(create)
     asyncio.run(analyze.analyze_long_transcript(client, text, None))
-    assert [phase for phase, _ in observations] == ["protocol_part", "protocol_part", "protocol_review"]
+    phases = [phase for phase, _ in observations]
+    assert phases[:2] == ["protocol_part", "protocol_part"]
+    assert phases[2:] and set(phases[2:]) == {"protocol_review"}
     assert llm_metrics._scope.get() == ("protocol", "none")
 
 
@@ -349,7 +354,7 @@ def test_planning_and_output_split_trace_correlate_with_the_failed_call(observat
         if count == 1:
             return response(finish="length", usage=SimpleNamespace(
                 prompt_tokens=1000, completion_tokens=2048, total_tokens=3048))
-        data = quality_response(body) if is_review(body) else {"summary": "Part", "revision_events": []}
+        data = quality_response(body) if is_review(body) else complete_protocol({"summary": "Part", "revision_events": []})
         return response(content=json.dumps(data))
 
     asyncio.run(analyze.analyze_long_transcript(client_for(create), "Я" * 2400, None))

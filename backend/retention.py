@@ -35,8 +35,8 @@ def purge_files(meeting_id: str) -> None:
         disk.invalidate_recordings()
 
 
-def trim_archive(user_id: str, actor: str = "система") -> None:
-    remove_pruned(store.prune_user_meetings(user_id), actor)
+def trim_archive(user_id: str, actor: str = "система", *, protect_id: str | None = None) -> None:
+    remove_pruned(store.prune_user_meetings(user_id, protect_id=protect_id), actor)
 
 
 def remove_pruned(meetings: list[dict[str, str]], actor: str = "система") -> None:

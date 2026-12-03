@@ -31,8 +31,11 @@ const diagnosticStageLabels: Record<string, string> = {
   protocol_review_output_split: "Раздельная сверка и саммари",
   protocol_checkpoint_hit: "Восстановление готовой части",
   protocol_output_split: "Дробление после лимита ответа",
+  proofread: "Корректура протокола",
+  term_discovery: "Поиск новых терминов",
 };
-const runPhaseLabels = { audio: "Расшифровка", protocol: "Протокол", upload: "Загрузка" };
+const runPhaseLabels = { audio: "Расшифровка", protocol: "Протокол", upload: "Загрузка",
+  proofread: "Корректура", term_discovery: "Поиск терминов" };
 const runStatusLabels: Record<string, string> = {
   running: "В работе", done: "Готово", review: "Готово к разметке", uploaded: "Загружено",
   error: "Ошибка", interrupted: "Прервано", stopped: "Остановлено", cancelled: "Отменено",

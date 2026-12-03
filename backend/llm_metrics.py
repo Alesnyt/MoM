@@ -6,10 +6,11 @@ import itertools
 import json
 import logging
 import time
-from contextlib import contextmanager
+import uuid
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Iterator
+from typing import Any, AsyncIterator, Iterator
 
 from . import config, context_budget, llm_failure, llm_schema
 
@@ -108,6 +109,63 @@ def request_scope(phase: str, retry_reason: str = "none") -> Iterator[None]:
         yield
     finally:
         _scope.reset(token)
+
+
+@asynccontextmanager
+async def operation_scope(phase: str) -> AsyncIterator[None]:
+    """Persist auxiliary operations that have no meeting pipeline trace.
+
+    The anonymous key is random: document contents, terms, user IDs and URLs
+    never enter this trace. Existing meeting runs remain the owning scope.
+    A broken diagnostics store must not prevent the underlying operation.
+    """
+    from . import diagnostics
+    from .background import run_sync
+
+    if diagnostics.current_trace_ref():
+        yield
+        return
+    captured = []
+
+    def begin():
+        try:
+            captured.append(diagnostics.begin_run(uuid.uuid4().hex, phase))
+            diagnostics.sample_run(captured[0])
+        except Exception:
+            pass
+
+    def finish(status):
+        if not captured:
+            return
+        try:
+            diagnostics.sample_run(captured[0])
+        except Exception:
+            pass
+        try:
+            diagnostics.finish_run(captured[0], status=status)
+        except Exception:
+            pass
+
+    try:
+        # run_sync waits for its thread even on repeated cancellation. Capture
+        # the run inside that thread so cancellation cannot orphan a new trace.
+        await run_sync(begin)
+    except asyncio.CancelledError:
+        await run_sync(finish, "cancelled")
+        raise
+    if not captured:
+        yield
+        return
+    status = "error"
+    try:
+        with diagnostics.run_scope(captured[0]):
+            yield
+        status = "done"
+    except asyncio.CancelledError:
+        status = "cancelled"
+        raise
+    finally:
+        await run_sync(finish, status)
 
 
 @contextmanager
@@ -216,7 +274,7 @@ def _input_metrics(kwargs: dict, phase: str, count, method: str) -> dict:
     if output is None:
         output = _integer(kwargs.get("max_completion_tokens"))
     limits = config.get_protocol_limits()
-    framing = 256 if phase in {"protocol", "protocol_part", "protocol_merge", "protocol_review"} else None
+    framing = 256 if phase in llm_schema.PHASES else None
     requested = estimated + output if output is not None else None
     return {
         "input_chars": sum(len(text) for _, text in texts),

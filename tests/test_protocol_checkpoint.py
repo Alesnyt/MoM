@@ -7,6 +7,7 @@ import pytest
 from backend import analyze, config, prompts, protocol_checkpoint, store
 from backend.mail import complete_protocol
 from tests.protocol_quality_fixtures import is_review, quality_response
+from tests.protocol_schema_fixtures import complete_protocol as protocol_fixture
 
 
 @pytest.fixture
@@ -30,7 +31,7 @@ def meeting(tmp_path, monkeypatch):
 
 def response(data, finish="stop"):
     return SimpleNamespace(choices=[SimpleNamespace(finish_reason=finish,
-        message=SimpleNamespace(content=json.dumps({"revision_events": [], **data})))])
+        message=SimpleNamespace(content=json.dumps({"revision_events": [], **protocol_fixture(data)})))])
 
 
 def run(meeting, create, text):

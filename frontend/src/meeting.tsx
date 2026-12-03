@@ -37,7 +37,7 @@ export function MeetingPane({
   ownerEmail?: string;
   directoryEnabled?: boolean;
   onTab: (tab: Tab) => void;
-  onRetry: (revision?: string) => void;
+  onRetry: (revision?: string, mode?: "auto" | "protocol" | "asr") => void;
   onStop: () => void;
   onRestart: () => void;
   onDelete: () => void;
@@ -177,14 +177,22 @@ export function MeetingPane({
             <button className="ghost" onClick={() => {
               if (rawResult?.edited_manually) {
                 if (meeting.result_revision && window.confirm("Собрать протокол по текущей разметке и заменить сохранённые правки?")) {
-                  onRetry(meeting.result_revision);
+                  onRetry(meeting.result_revision, "protocol");
                 }
               } else {
-                onRetry();
+                onRetry(undefined, meeting.transcript ? "protocol" : "asr");
               }
             }}>
-              {(rawResult?.edited_manually || meeting.status === "error" || meeting.source_type === "text") && meeting.transcript ? "Собрать протокол" : "Повторить"}
+              {meeting.transcript ? "Собрать протокол" : "Повторить"}
             </button>
+          )}
+          {(meeting.status === "error" || meeting.status === "done") && meeting.transcript
+            && meeting.source_type !== "text" && !rawResult?.edited_manually && (
+            <button className="ghost" onClick={() => {
+              if (window.confirm("Распознать запись заново? Потребуется повторная проверка спикеров. Предыдущий протокол сохранится до успешной пересборки.")) {
+                onRetry(undefined, "asr");
+              }
+            }}>Распознать заново</button>
           )}
           {!processing && (
             <button className="ghost danger" onClick={onDelete}>
@@ -213,7 +221,7 @@ export function MeetingPane({
         <div className="error-card">
           <strong>Не удалось прочитать сохранённый протокол</strong>
           <p>Ответ модели имеет неверный формат. Сформируйте протокол заново.</p>
-          <button onClick={() => onRetry()}>Повторить обработку</button>
+          <button onClick={() => onRetry(undefined, meeting.transcript ? "protocol" : "auto")}>Повторить обработку</button>
           <TranscriptView meeting={meeting} onUpdated={onUpdated} directoryEnabled={directoryEnabled} />
         </div>
       )}

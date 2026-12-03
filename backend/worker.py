@@ -186,5 +186,5 @@ async def _run_job_scoped(meeting_id: str) -> None:
             if meeting["status_message"] != "Остановлено":
                 record_outcome("error")
             if meeting.get("user_id"):
-                await background.run_sync(retention.trim_archive, meeting["user_id"])
+                await background.run_sync(retention.trim_archive, meeting["user_id"], protect_id=meeting_id)
         notify_work()

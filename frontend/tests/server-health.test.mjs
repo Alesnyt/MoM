@@ -136,3 +136,22 @@ test('a hung health request is aborted and becomes retryable', async () => {
   assert.ok(await view.findByRole('button', {name:'Проверить подключение'}));
   assert.equal(view.queryByText('Не найден ffmpeg.'), null);
 });
+
+test('independent transcription accepts recordings while the protocol model is offline', async () => {
+  mockApi(() => Response.json({...healthy,
+    openai:{configured:false, connected:false, message:'LLM offline'},
+    transcription:{ready:true, message:''}}));
+  const view = render(React.createElement(App));
+  await view.findByRole('button', {name:'Обработать'});
+  chooseFile(view);
+  await ready(view);
+  assert.equal(view.queryByText(/Обработка записей сейчас недоступна/), null);
+});
+
+test('unconfigured transcription blocks recordings even when the protocol model is ready', async () => {
+  mockApi(() => Response.json({...healthy, transcription:{ready:false, message:'Configure speech'}}));
+  const view = render(React.createElement(App));
+  await view.findByRole('button', {name:'Обработать'});
+  chooseFile(view);
+  assert.equal(view.getByRole('button', {name:'Обработать'}).disabled, true);
+});

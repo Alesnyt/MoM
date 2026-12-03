@@ -10,7 +10,8 @@ from .llm_failure import (
     ORIGINS, PARAMS, PROVIDER_CODES, TOKEN_FIELDS,
 )
 
-PHASES = frozenset({"protocol", "protocol_part", "protocol_merge", "protocol_review", "name_review"})
+PHASES = frozenset({"protocol", "protocol_part", "protocol_merge", "protocol_review", "name_review",
+                    "proofread", "term_discovery"})
 NUMBERS = frozenset({
     "seconds", "input_chars", "input_messages", "prompt_tokens", "completion_tokens", "total_tokens",
     "reasoning_tokens", "cached_tokens", "http_status", "sdk_attempts", "http_attempts", "ttft_seconds", "max_tokens",
@@ -30,7 +31,7 @@ ENUMS = {
     "finish_reason": frozenset({"stop", "length", "tool_calls", "content_filter", "function_call", "other", "unknown"}),
     "outcome": frozenset({"ok", "error", "cancelled"}),
     "retry_reason": frozenset({"none", "json_fallback", "context_split", "output_split", "error_retry",
-                               "review_compact", "review_separate"}),
+                               "review_compact", "review_separate", "review_bounded"}),
     "error_kind": ERROR_KINDS,
     "failure_reason": FAILURE_REASONS,
     "limit_side": LIMIT_SIDES,
@@ -43,12 +44,12 @@ ENUMS = {
     "output_cap_reached": frozenset({"yes", "no", "unknown"}),
     "configured_context_cap_reached": frozenset({"yes", "no", "unknown"}),
     "json_mode": frozenset({"json_object", "plain"}),
-    "review_pass": frozenset({"combined", "ledger", "narrative"}),
-    "source_scope": frozenset({"full_transcript", "selected_turns"}),
+    "review_pass": frozenset({"combined", "ledger", "narrative", "verification", "bounded_ledger", "narrative_reduce"}),
+    "source_scope": frozenset({"full_transcript", "selected_turns", "source_window"}),
     "event": frozenset({"plan", "local_limit", "recovery", "validation", "checkpoint"}),
     "strategy": frozenset({"full", "split", "split_input", "split_output", "review_compact",
                             "review_separate", "retry_exhausted", "cache_result", "cache_split",
-                            "review_budget_exceeded", "protocol_budget_exceeded"}),
+                            "review_budget_exceeded", "protocol_budget_exceeded", "review_bounded"}),
     "validation_outcome": frozenset({"passed", "failed", "not_checked"}),
     "validation_code": frozenset({"none", "invalid_json", "invalid_schema", "invalid_result",
                                    "invalid_evidence", "quality_unresolved", "review_incomplete",

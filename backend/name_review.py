@@ -9,7 +9,7 @@ from typing import Any
 
 from openai import BadRequestError
 
-from . import control, prompts, store, llm_metrics, llm_failure
+from . import config, context_budget, control, prompts, store, llm_metrics, llm_failure
 from .background import run_sync
 from .analyze import _chat_kwargs, json_format_unsupported
 from .config import get_chat_model
@@ -28,22 +28,42 @@ def named_participants(document: dict) -> list[dict]:
     ]
 
 
-def _chunks(segments: list[dict]):
+def _payload(participants: list[dict], segments: list[dict]) -> str:
+    return json.dumps({"participants": participants, "segments": segments}, ensure_ascii=False)
+
+
+def _output_limit() -> int:
+    limits = config.get_protocol_limits()
+    return min(4096, limits.output_tokens, limits.context_tokens // 4)
+
+
+def _chunks(segments: list[dict], *, fits=lambda rows: True):
+    def rows(indices):
+        return [{"segment_index": i, "speaker": segments[i].get("speaker"), "text": segments[i]["text"]}
+                for i in indices]
+
     start = 0
     while start < len(segments):
         end, size = start, 0
         while end < len(segments) and (end == start or size + len(segments[end]["text"]) <= CHUNK_CHARS):
+            if not fits(rows(range(start, end + 1))):
+                break
             size += len(segments[end]["text"])
             end += 1
+        if end == start:
+            raise ValueError("Недостаточно контекста модели для проверки имён")
         # Neighbours are context only; each segment is edited in exactly one chunk.
-        yield start, end, [
-            {"segment_index": i, "speaker": segments[i].get("speaker"), "text": segments[i]["text"]}
-            for i in range(max(0, start - 2), min(len(segments), end + 2))
-        ]
+        indices = list(range(start, end))
+        for neighbour in (start - 1, end, start - 2, end + 1):
+            if 0 <= neighbour < len(segments):
+                candidate = sorted([*indices, neighbour])
+                if fits(rows(candidate)):
+                    indices = candidate
+        yield start, end, rows(indices)
         start = end
 
 
-def _review_segments(segments: list[dict]) -> tuple[list[dict], list[tuple[int, int]]]:
+def _review_segments(segments: list[dict], *, fits=lambda rows: True) -> tuple[list[dict], list[tuple[int, int]]]:
     """Split oversized imported turns without changing their stored boundaries."""
     pieces, locations = [], []
     limit = max(1000, CHUNK_CHARS // 2)
@@ -52,9 +72,22 @@ def _review_segments(segments: list[dict]) -> tuple[list[dict], list[tuple[int, 
         offset = 0
         while offset < len(text):
             end = min(len(text), offset + limit)
+            def piece_fits(stop):
+                return fits([{"segment_index": len(pieces), "speaker": segment.get("speaker"),
+                              "text": text[offset:stop]}])
+            if not piece_fits(end):
+                low, high, end = offset + 1, end, offset
+                while low <= high:
+                    middle = (low + high) // 2
+                    if piece_fits(middle):
+                        end, low = middle, middle + 1
+                    else:
+                        high = middle - 1
+                if end == offset:
+                    raise ValueError("Недостаточно контекста модели для проверки имён")
             if end < len(text):
-                boundary = text.rfind(" ", offset + limit // 2, end)
-                if boundary >= 0:
+                boundary = text.rfind(" ", offset + (end - offset) // 2, end)
+                if boundary >= 0 and piece_fits(boundary + 1):
                     end = boundary + 1
             pieces.append({"speaker": segment.get("speaker"), "text": text[offset:end]})
             locations.append((index, offset))
@@ -81,10 +114,10 @@ def _remap_mention(item: dict, pieces: list[dict], locations: list[tuple[int, in
 
 async def _request(client, settings: dict, participants: list[dict], segments: list[dict]) -> list:
     kwargs: dict[str, Any] = {
-        "model": get_chat_model(), "temperature": 0,
+        "model": get_chat_model(), "temperature": 0, "max_tokens": _output_limit(),
         "messages": [
             {"role": "system", "content": settings["name_review_prompt"]},
-            {"role": "user", "content": json.dumps({"participants": participants, "segments": segments}, ensure_ascii=False)},
+            {"role": "user", "content": _payload(participants, segments)},
         ],
         **_chat_kwargs(),
     }
@@ -165,6 +198,11 @@ def apply_mentions(document: dict, mentions: list, participants: list[dict]) -> 
 
 
 async def review_names(client, document: dict, *, on_progress=None) -> dict:
+    with config.model_settings_scope():
+        return await _review_names(client, document, on_progress=on_progress)
+
+
+async def _review_names(client, document: dict, *, on_progress=None) -> dict:
     settings = prompts.snapshot()
     result = copy.deepcopy(document)
     # Every new check starts from the preserved source, not a previous LLM correction.
@@ -172,9 +210,11 @@ async def review_names(client, document: dict, *, on_progress=None) -> dict:
         if "original_text" in segment:
             segment["text"] = segment["original_text"]
     participants = named_participants(result)
-    source = {"validator_version": 2, "speakers": participants, "segments": [{k: v for k, v in s.items() if k != "original_text"} for s in result.get("segments") or []],
+    limits = config.get_protocol_limits()
+    source = {"validator_version": 3, "speakers": participants, "segments": [{k: v for k, v in s.items() if k != "original_text"} for s in result.get("segments") or []],
               "prompt": settings["name_review_prompt"], "enabled": settings["name_review_enabled"],
-              "model": get_chat_model()}
+              "model": get_chat_model(), "profile": limits.profile_id,
+              "context_tokens": limits.context_tokens, "output_tokens": _output_limit()}
     fingerprint = hashlib.sha256(json.dumps(source, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     previous = document.get("name_review") or {}
     if previous.get("fingerprint") == fingerprint and previous.get("status") == "done":
@@ -190,8 +230,11 @@ async def review_names(client, document: dict, *, on_progress=None) -> dict:
         return result
     mentions: list = []
     try:
-        pieces, locations = _review_segments(result["segments"])
-        for start, end, context in _chunks(pieces):
+        count = context_budget.token_counter()
+        budget = limits.context_tokens - _output_limit() - count(settings["name_review_prompt"]) - 256
+        fits = lambda rows: count(_payload(participants, rows)) <= budget
+        pieces, locations = _review_segments(result["segments"], fits=fits)
+        for start, end, context in _chunks(pieces, fits=fits):
             if on_progress:
                 await run_sync(on_progress, f"Проверяю имена · фрагменты {start + 1}–{end} из {len(pieces)}")
             received = await _request(client, settings, participants, context)

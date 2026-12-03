@@ -90,10 +90,11 @@ def test_audio_then_protocol_persist_separate_private_runs(installation, monkeyp
     monkeypatch.setattr(pipeline, "_analyze_with_heartbeat", analyze)
     asyncio.run(pipeline.process_meeting(meeting_id))
     assert store.get_meeting(meeting_id)["status"] == "review"
+    assert client.close.await_count == 0  # Local ASR has no protocol client.
     store.update_meeting(meeting_id, status="analyzing")
     asyncio.run(pipeline.process_meeting(meeting_id))
     assert store.get_meeting(meeting_id)["status"] == "done"
-    assert client.close.await_count == 2
+    assert client.close.await_count == 1
     assert not diagnostics._active
     assert diagnostics.initialize()  # final records remain durable after restart initialization
     report = diagnostics.export_report()

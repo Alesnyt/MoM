@@ -95,6 +95,18 @@ def init_db() -> None:
             payload TEXT NOT NULL,
             PRIMARY KEY(meeting_id, generation, request_key)
         )""")
+        # A rebuild works on the meeting row, but may not destroy the last
+        # published version. Keep its exact stored bytes until publication or
+        # rollback; this also survives worker and server restarts.
+        conn.execute("""CREATE TABLE IF NOT EXISTS meeting_reprocessing_snapshot (
+            meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            duration_seconds REAL,
+            language TEXT,
+            transcript TEXT,
+            segments_json TEXT,
+            result_json TEXT NOT NULL
+        )""")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -325,14 +337,34 @@ def is_manual_protocol(result: object) -> bool:
     return isinstance(result, dict) and result.get("edited_manually") is True
 
 
+def snapshot_for_reprocessing(meeting_id: str, *, connection: sqlite3.Connection) -> None:
+    """Protect the last publication in the transaction that starts a rebuild."""
+    # A restart of an already running rebuild must keep the original
+    # publication, not replace it with partially processed working data.
+    connection.execute(
+        """INSERT OR IGNORE INTO meeting_reprocessing_snapshot
+           (meeting_id, title, duration_seconds, language, transcript, segments_json, result_json)
+           SELECT id, title, duration_seconds, language, transcript, segments_json, result_json
+           FROM meetings WHERE id=? AND result_json IS NOT NULL""",
+        (meeting_id,),
+    )
+
+
 def queue_reprocessing(meeting: dict, *, connection: sqlite3.Connection | None = None,
                        resume_transcript: bool = False) -> None:
-    manual = is_manual_protocol(meeting.get("result"))
-    keep = (manual or meeting.get("source_type") == "text" or resume_transcript) and bool((meeting.get("transcript") or "").strip())
-    fields = {} if keep else {"transcript": None, "transcript_segments": None, "language": None}
-    if not manual:
-        fields["result"] = None
     with (connect() if connection is None else nullcontext(connection)) as conn:
+        if connection is None:
+            conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM meetings WHERE id=?", (meeting["id"],)).fetchone()
+        if row is None:
+            return
+        snapshot_for_reprocessing(meeting["id"], connection=conn)
+        meeting = _serialize(row)
+        manual = is_manual_protocol(meeting.get("result"))
+        keep = (manual or meeting.get("source_type") == "text" or resume_transcript) and bool((meeting.get("transcript") or "").strip())
+        fields = {} if keep else {"transcript": None, "transcript_segments": None, "language": None}
+        if not manual:
+            fields["result"] = None
         # Explicit rebuild starts fresh. An error retry with the same saved
         # transcript may reuse validated intermediate protocol results.
         if not resume_transcript or not keep:
@@ -346,10 +378,25 @@ def queue_reprocessing(meeting: dict, *, connection: sqlite3.Connection | None =
 
 def finish_processing_error(meeting_id: str, *, status_message: str, error: str,
                             progress: int | None = None, connection: sqlite3.Connection | None = None) -> None:
-    """Keep a previously published manual protocol available after a failed rebuild."""
+    """Restore the last published version after a failed or stopped rebuild."""
     with (connect() if connection is None else nullcontext(connection)) as conn:
         if connection is None:
             conn.execute("BEGIN IMMEDIATE")
+        snapshot = conn.execute(
+            "SELECT * FROM meeting_reprocessing_snapshot WHERE meeting_id=?", (meeting_id,),
+        ).fetchone()
+        if snapshot is not None:
+            conn.execute(
+                """UPDATE meetings SET title=?, duration_seconds=?, language=?, transcript=?,
+                   segments_json=?, result_json=?, status='done', progress=100,
+                   status_message=?, error=? WHERE id=?""",
+                (snapshot["title"], snapshot["duration_seconds"], snapshot["language"],
+                 snapshot["transcript"], snapshot["segments_json"], snapshot["result_json"],
+                 status_message, error, meeting_id),
+            )
+            conn.execute("DELETE FROM meeting_reprocessing_snapshot WHERE meeting_id=?", (meeting_id,))
+            conn.execute("DELETE FROM protocol_checkpoints WHERE meeting_id=?", (meeting_id,))
+            return
         row = conn.execute("SELECT result_json FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
         previous = json.loads(row["result_json"]) if row and row["result_json"] else None
         saved = is_manual_protocol(previous)
@@ -438,7 +485,8 @@ def list_meetings(user_id: str | None = None, *, body: bool = False) -> list[dic
 ACTIVE_STATUSES = {"queued", "extracting", "transcribing", "analyzing"}
 
 
-def prune_user_meetings(user_id: str, *, connection: sqlite3.Connection | None = None) -> list[dict[str, str]]:
+def prune_user_meetings(user_id: str, *, connection: sqlite3.Connection | None = None,
+                        protect_id: str | None = None) -> list[dict[str, str]]:
     with (connect() if connection is None else nullcontext(connection)) as conn:
         if connection is None:
             conn.execute("BEGIN IMMEDIATE")
@@ -448,11 +496,12 @@ def prune_user_meetings(user_id: str, *, connection: sqlite3.Connection | None =
         expired = conn.execute(
             """SELECT id, title FROM (
                    SELECT id, title, status FROM meetings WHERE user_id = ? AND status IN ('done', 'error')
-                   ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
+                   ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END,
+                            created_at DESC, rowid DESC LIMIT -1 OFFSET ?
                ) AS expired WHERE status = 'error' OR NOT EXISTS (
                    SELECT 1 FROM protocol_mail WHERE meeting_id = expired.id AND state IN ('pending', 'sending')
                )""",
-            (user_id, max(1, int(user["archive_limit"]))),
+            (user_id, protect_id, max(1, int(user["archive_limit"]))),
         ).fetchall()
         _enqueue_recording_cleanup(conn, [row["id"] for row in expired])
         conn.executemany("DELETE FROM meetings WHERE id = ?", [(row["id"],) for row in expired])

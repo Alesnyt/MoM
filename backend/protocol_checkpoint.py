@@ -16,7 +16,7 @@ _current: ContextVar[str | None] = ContextVar("protocol_checkpoint_meeting", def
 MAX_ENTRIES = 512
 MAX_BYTES = 16 * 1024 * 1024
 MAX_ENTRY_BYTES = 1024 * 1024
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 
 @contextmanager

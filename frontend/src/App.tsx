@@ -342,11 +342,11 @@ export default function App() {
     }
   }
 
-  async function onRetry(id: string, revision?: string) {
+  async function onRetry(id: string, revision?: string, mode: "auto" | "protocol" | "asr" = "auto") {
     const generation = userGeneration.current;
     setError(null);
     try {
-      const updated = await retryMeeting(id, revision);
+      const updated = await retryMeeting(id, revision, mode);
       if (generation !== userGeneration.current) return;
       setMeetings((rows) => rows.map((row) => (row.id === id ? updated : row)), id);
       setSelectedId(id);
@@ -650,6 +650,7 @@ export default function App() {
               busy={busy}
               serverUnavailable={serverUnavailable}
               keyStatus={health?.openai ?? null}
+              transcription={health?.transcription}
               queue={liveQueue}
               mailReady={Boolean(health?.smtp?.configured)}
               maxUploadBytes={health?.max_upload_bytes}
@@ -669,7 +670,7 @@ export default function App() {
               directoryEnabled={Boolean(health?.ldap?.configured)}
               onTab={setTab}
               onEditorDirty={onEditorDirty}
-              onRetry={revision => void onRetry(selected.id, revision)}
+              onRetry={(revision, mode) => void onRetry(selected.id, revision, mode)}
               onStop={() => void onStop(selected.id)}
               onRestart={() => void onRestart(selected.id)}
               onDelete={() => onDelete(selected.id)}
@@ -685,6 +686,7 @@ export default function App() {
               busy={busy}
               serverUnavailable={serverUnavailable}
               keyStatus={health?.openai ?? null}
+              transcription={health?.transcription}
               queue={liveQueue}
               mailReady={Boolean(health?.smtp?.configured)}
               maxUploadBytes={health?.max_upload_bytes}

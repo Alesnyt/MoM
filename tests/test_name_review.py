@@ -8,6 +8,7 @@ from openai import BadRequestError
 
 from backend import analyze, config, context_budget, control, name_review, pipeline, prompts, store, protocol_quality
 from tests.protocol_quality_fixtures import is_review, quality_response
+from tests.protocol_schema_fixtures import complete_protocol
 
 
 @pytest.fixture
@@ -42,6 +43,8 @@ def client_for(create):
 
 
 def response(data):
+    if "mentions" not in data and "status" not in data:
+        data = complete_protocol(data)
     return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=json.dumps({"revision_events": [], **data})))])
 
 
@@ -231,12 +234,14 @@ def test_oversized_intermediate_protocols_fail_closed_without_unverified_merge(d
         return response({"summary": str(len(calls)) + "Я" * 4000, "decisions": [f"Решение {len(calls)}"]})
 
     text = "\n".join(f"[реплика {index}] Анна: " + "А" * 3200 for index in range(1, 5))
-    # The old local concatenation bypassed chronological verification. If
-    # even the compact evidence ledger cannot fit, do not publish it.
+    # Oversized partial narratives now trigger bounded review. A provider
+    # returning another partial protocol instead of review coverage is still
+    # rejected; local concatenation must never bypass verification.
     with pytest.raises(protocol_quality.ProtocolQualityError):
         asyncio.run(analyze.analyze_long_transcript(client_for(create), text, "Встреча"))
-    assert len(calls) == 4
-    assert all(not is_review(body) for body in calls)
+    assert len(calls) == 5
+    assert all(not is_review(body) for body in calls[:4])
+    assert is_review(calls[-1])
 
 
 def test_corporate_glossary_and_roles_share_a_bounded_prompt(db, monkeypatch):

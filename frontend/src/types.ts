@@ -178,7 +178,7 @@ export type DiagnosticsSummary = {
   recent_runs: {
     run: string;
     meeting: string;
-    phase: "audio" | "protocol" | "upload";
+    phase: "audio" | "protocol" | "upload" | "proofread" | "term_discovery";
     status: string;
     started_at: string;
     elapsed_seconds: number | null;
@@ -245,6 +245,7 @@ export type Health = {
   ui?: boolean;
   theme?: "classic" | "t2";
   openai: OpenAIStatus;
+  transcription?: { ready: boolean; message: string };
   protocol_limits?: ProtocolLimits;
   asr?: { engine: string; base_url: string; model: string; key_set: boolean };
   queue?: QueueStatus;

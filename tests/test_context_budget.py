@@ -7,11 +7,12 @@ from openai import BadRequestError
 
 from backend import analyze, config, context_budget, prompts, protocol_quality
 from tests.protocol_quality_fixtures import is_review, quality_response
+from tests.protocol_schema_fixtures import complete_protocol
 
 
 def response(data, finish_reason='stop'):
     return SimpleNamespace(choices=[SimpleNamespace(finish_reason=finish_reason,
-        message=SimpleNamespace(content=json.dumps({"revision_events": [], **data})))])
+        message=SimpleNamespace(content=json.dumps({"revision_events": [], **complete_protocol(data)})))])
 
 
 def client_for(create):

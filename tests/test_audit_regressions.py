@@ -94,12 +94,15 @@ def test_name_review_accepts_component_of_full_participant_name():
     {'mom': {'next_meeting': []}}, {'date_hint': {}},
 ])
 def test_invalid_protocol_rejected_before_storage(bad):
+    from tests.protocol_schema_fixtures import complete_protocol
     with pytest.raises(ValueError, match='Неверная структура протокола'):
-        analyze._parse_result(json.dumps(bad))
+        analyze._parse_result(json.dumps(complete_protocol(bad)))
 
 
 def test_valid_protocol_and_missing_optional_fields():
-    value = analyze._parse_result('```json\n{"summary":"Текст","action_items":[{"task":"Сделать"}]}\n```')
+    from tests.protocol_schema_fixtures import complete_protocol
+    payload = complete_protocol({"summary": "Текст", "action_items": [{"task": "Сделать"}]})
+    value = analyze._parse_result('```json\n' + json.dumps(payload) + '\n```')
     assert value['participants'] == []
     assert value['mom']['agenda'] == []
     assert value['action_items'][0]['assignee'] is None

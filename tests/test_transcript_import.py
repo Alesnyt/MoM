@@ -118,7 +118,11 @@ def test_review_persistence_rename_reassign_and_protocol(client, monkeypatch):
     restarted = client.post(f"/api/meetings/{mid}/restart").json()
     assert restarted["segments"] == moved["segments"]
     assert restarted["source_type"] == "text"
-    assert client.post(f"/api/meetings/{mid}/stop").json()["status"] == "error"
+    restored = client.post(f"/api/meetings/{mid}/stop").json()
+    assert restored["status"] == "done"
+    assert restored["result"]["summary"] == "Готово"
+    assert restored["transcript"] == moved["transcript"]
+    assert restored["error"] == "Обработка остановлена"
     assert client.post(f"/api/meetings/{mid}/retry").json()["transcript"] == moved["transcript"]
     control.release(mid)
 

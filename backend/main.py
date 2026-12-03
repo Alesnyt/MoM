@@ -21,7 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
-from . import directory_search, protocol_editor, remote_asr, request_origin
+from . import directory_search, protocol_editor, remote_asr, request_origin, processing_readiness
 from .request_limits import RequestLimitsMiddleware
 from pydantic import ValidationError
 from .api_schemas import (
@@ -242,6 +242,7 @@ def _health(*, full: bool = False) -> dict:
         "theme": config.get_ui_theme(),
         "max_upload_bytes": config.MAX_UPLOAD_BYTES,
         "openai": keys.snapshot() if full else keys.public_snapshot(),
+        "transcription": processing_readiness.transcription_status(),
         **({"asr": config.asr_admin_settings(), "protocol_limits": config.protocol_limits_snapshot()} if full else {}),
         "queue": store.queue_stats(),
         "smtp": smtp_snapshot(full=full),
@@ -993,12 +994,9 @@ def _create_audio_meeting(request: Request, file: StarletteUploadFile, title: st
                                 *, calendar_context: dict | None = None) -> dict:
     if not ffmpeg_available():
         raise HTTPException(status_code=500, detail="Установите ffmpeg и ffprobe")
-    if not keys.snapshot()["connected"]:
-        status = keys.snapshot()
-        raise HTTPException(
-            status_code=400,
-            detail=status["message"] or "Сначала подключите ключ в разделе «Администрирование»",
-        )
+    transcription = processing_readiness.transcription_status()
+    if not transcription["ready"]:
+        raise HTTPException(status_code=400, detail=transcription["message"])
 
     original = file.filename or "recording.webm"
     suffix = Path(original).suffix.lower() or ".webm"
@@ -1068,6 +1066,7 @@ def retry_meeting(
     meeting_id: str,
     user: dict = Depends(require_user),
     revision: str | None = None,
+    mode: Literal["auto", "protocol", "asr"] = "auto",
 ) -> dict:
     # The worker claims jobs in its own transaction. Keep the eligibility check
     # and enqueue together so concurrent retries cannot requeue an active job.
@@ -1075,20 +1074,31 @@ def retry_meeting(
         meeting = _owned(row, user)
         if meeting["status"] not in {"error", "done"}:
             raise HTTPException(status_code=409, detail="Эта встреча ещё обрабатывается")
+        manual = store.is_manual_protocol(meeting.get("result"))
+        if mode == "asr" and (manual or meeting.get("source_type") == "text"):
+            raise HTTPException(409, "Для этой встречи доступна пересборка по сохранённой расшифровке.")
+        resume = (mode == "protocol" or manual or meeting.get("source_type") == "text"
+                  or (mode == "auto" and meeting["status"] == "error" and bool((meeting.get("transcript") or "").strip())))
+        if mode == "protocol" and not (meeting.get("transcript") or "").strip():
+            raise HTTPException(409, "Для пересборки протокола нужна сохранённая расшифровка.")
         if store.is_manual_protocol(meeting.get("result")) or revision is not None:
             if revision != meeting["result_revision"]:
                 raise HTTPException(409, "Откройте актуальную версию протокола и подтвердите замену ручных правок.")
             if not (meeting.get("transcript") or "").strip():
                 raise HTTPException(409, "Для пересборки протокола нужна сохранённая расшифровка.")
-        if not keys.snapshot()["connected"]:
+        if resume and not keys.snapshot()["connected"]:
             status = keys.snapshot()
             raise HTTPException(
                 status_code=400,
                 detail=status["message"] or "Сначала подключите ключ в разделе «Администрирование»",
             )
+        if not resume:
+            transcription = processing_readiness.transcription_status()
+            if not transcription["ready"]:
+                raise HTTPException(400, transcription["message"])
         _check_mail_queue(connection, meeting_id)
         store.queue_reprocessing(meeting, connection=connection,
-                                 resume_transcript=meeting["status"] == "error")
+                                 resume_transcript=resume)
     store.refresh_queue_messages()
     worker.notify_work()
     updated = store.get_meeting(meeting_id)
@@ -1170,12 +1180,17 @@ def _halt_processing(meeting_id: str, user: dict, *, restart: bool) -> dict:
         meeting = _owned(row, user)
         if meeting["status"] not in store.ACTIVE_STATUSES:
             raise HTTPException(status_code=409, detail="Эта встреча сейчас не обрабатывается")
-        if restart and not keys.snapshot()["connected"]:
+        needs_protocol = store.is_manual_protocol(meeting.get("result")) or meeting.get("source_type") == "text"
+        if restart and needs_protocol and not keys.snapshot()["connected"]:
             status = keys.snapshot()
             raise HTTPException(
                 status_code=400,
                 detail=status["message"] or "Сначала подключите ключ в разделе «Администрирование»",
             )
+        if restart and not needs_protocol:
+            transcription = processing_readiness.transcription_status()
+            if not transcription["ready"]:
+                raise HTTPException(400, transcription["message"])
         if meeting["status"] == "queued":
             # No worker can claim this row until the transition commits. Applying
             # queued requests here avoids cancellation flags leaking into a new job.
@@ -1258,6 +1273,7 @@ def _save_segments(
         fields["result"] = replace_speaker_label(result, replace_from, replace_to)
     if rebuild:
         _check_mail_queue(connection, meeting_id)
+        store.snapshot_for_reprocessing(meeting_id, connection=connection)
         fields["result"] = None
         fields.update(status="queued", status_message="Обновляю протокол после правки спикеров",
                       error=None, progress=88, queued_at=store.utc_now())

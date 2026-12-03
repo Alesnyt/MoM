@@ -26,6 +26,33 @@ const initial = { id: 'one', title: 'План', created_at: '2026-11-20', status
     decisions: [], key_points: [], action_items: [], mom: { agenda: [], next_meeting: null } } };
 const reply = (value, status = 200) => new Response(JSON.stringify(value), { status });
 
+test('retry defaults to saved transcript and full ASR is a separate confirmed action', () => {
+  const requested = [];
+  const view = render(React.createElement(MeetingPane, {
+    meeting:{...initial, transcript:'Сохранённая расшифровка'}, tab:'overview',
+    onRetry:(revision, mode) => requested.push({revision, mode}),
+  }));
+  fireEvent.click(view.getByRole('button', {name:'Собрать протокол'}));
+  assert.deepEqual(requested, [{revision:undefined, mode:'protocol'}]);
+  window.confirm = () => false;
+  fireEvent.click(view.getByRole('button', {name:'Распознать заново'}));
+  assert.equal(requested.length, 1);
+  window.confirm = () => true;
+  fireEvent.click(view.getByRole('button', {name:'Распознать заново'}));
+  assert.deepEqual(requested[1], {revision:undefined, mode:'asr'});
+});
+
+test('an imported transcript offers protocol retry without audio reprocessing', () => {
+  const requested = [];
+  const view = render(React.createElement(MeetingPane, {
+    meeting:{...initial, transcript:'Импортированный текст', source_type:'text'}, tab:'overview',
+    onRetry:(revision, mode) => requested.push(mode),
+  }));
+  assert.equal(view.queryByRole('button', {name:'Распознать заново'}), null);
+  fireEvent.click(view.getByRole('button', {name:'Собрать протокол'}));
+  assert.deepEqual(requested, ['protocol']);
+});
+
 async function open() {
   function App() {
     const [meeting, update] = React.useState(initial);

@@ -1,5 +1,6 @@
 """Protocol/name review must not double network, quota or authentication failures."""
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,6 +11,7 @@ from openai import (
 )
 
 from backend import analyze, name_review
+from tests.protocol_schema_fixtures import complete_protocol
 
 
 def provider_error(cls, status, message):
@@ -52,7 +54,7 @@ def test_unrelated_errors_are_not_retried(operation, error):
 ])
 def test_explicit_format_rejection_retries_once(operation, message):
     response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
-        content='{"title":"Встреча","summary":"Итог","mentions":[]}'
+        content=json.dumps(complete_protocol({"summary": "Итог", "mentions": []}))
     ))])
     create = AsyncMock(side_effect=[provider_error(BadRequestError, 400, message), response])
     asyncio.run(request(operation, create))

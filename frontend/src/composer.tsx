@@ -16,6 +16,7 @@ export function Composer({
   busy,
   serverUnavailable = false,
   keyStatus,
+  transcription,
   queue,
   mailReady,
   maxUploadBytes,
@@ -30,6 +31,7 @@ export function Composer({
   busy: boolean;
   serverUnavailable?: boolean;
   keyStatus: OpenAIStatus | null;
+  transcription?: { ready: boolean; message: string };
   queue?: { active: number; waiting: number; limit: number };
   mailReady: boolean;
   maxUploadBytes?: number;
@@ -72,13 +74,13 @@ export function Composer({
   }
 
   const queued = (queue?.active || 0) + (queue?.waiting || 0);
-  const blocked = uploadBlockedReason(keyStatus);
-  const keyReady = keyStatus?.connected === true;
+  const blocked = transcription ? (transcription.ready ? null : transcription.message) : uploadBlockedReason(keyStatus);
+  const asrReady = transcription?.ready ?? keyStatus?.connected === true;
   const limitReady = Number.isFinite(maxUploadBytes) && (maxUploadBytes ?? 0) > 0;
   const sizeError = mode === "audio" && file && limitReady
     ? recordingSizeError(file.size, maxUploadBytes!) : null;
   const cannotUpload = busy || serverUnavailable || calendarPending || (mode === "audio"
-    ? !file || !keyReady || !limitReady || Boolean(sizeError)
+    ? !file || !asrReady || !limitReady || Boolean(sizeError)
     : !file && !text.trim());
 
   return (

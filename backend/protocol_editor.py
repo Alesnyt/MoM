@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from openai import BadRequestError, OpenAIError
 from pydantic import BaseModel, Field
 
-from . import config, context_budget
+from . import config, context_budget, llm_failure, llm_metrics
 from .analyze import (
     ProtocolAction, ProtocolMinutes, ProtocolResult, ProtocolTopic, StoredProtocolResult,
     _chat_kwargs, json_format_unsupported, make_client,
@@ -93,28 +93,47 @@ def prose_fields(result: ProtocolDraft) -> dict[str, str]:
     return {key: value for key, value in fields.items() if value}
 
 
+def _output_limit() -> int:
+    limits = config.get_protocol_limits()
+    return min(4096, limits.output_tokens, limits.context_tokens // 4)
+
+
 def batches(fields: dict[str, str]) -> Iterator[dict[str, str]]:
-    # Budget includes JSON escaping of each field and the system / reply allowance.
-    budget = min(12000, config.PROTOCOL_CONTEXT_TOKENS - context_budget.output_tokens()
-                 - context_budget.estimate_tokens(PROMPT) - 192)
+    # Use the same effective profile and actual reply cap as the request. A
+    # provider override can be larger than the legacy global context setting.
+    count = context_budget.token_counter()
+    budget = min(12000, config.get_protocol_limits().context_tokens - _output_limit()
+                 - count(PROMPT) - 256)
+    if budget <= 0:
+        raise ValueError("Недостаточно контекста модели для проверки русского языка")
+
+    def fits(value):
+        return count(json.dumps(value, ensure_ascii=False)) <= budget
+
     parts: dict[str, str] = {}
-    used = 0
     for name, text in fields.items():
         while text:
-            size = min(len(text), budget)
-            while context_budget.estimate_tokens(json.dumps({name: text[:size]}, ensure_ascii=False)) > budget:
-                size //= 2
+            size = min(len(text), 12000)
+            if not fits({name: text[:size]}):
+                low, high, size = 1, size, 0
+                while low <= high:
+                    middle = (low + high) // 2
+                    if fits({name: text[:middle]}):
+                        size, low = middle, middle + 1
+                    else:
+                        high = middle - 1
+            # Never keep yielding empty slices or halving zero/negative sizes.
+            if not size:
+                raise ValueError("Поле документа не помещается в контекст модели")
             if size < len(text):
                 boundary = text.rfind(" ", size // 2, size)
-                if boundary >= 0:
+                if boundary >= 0 and fits({name: text[:boundary + 1]}):
                     size = boundary + 1
             piece, text = text[:size], text[size:]
-            cost = context_budget.estimate_tokens(json.dumps({name: piece}, ensure_ascii=False))
-            if parts and (name in parts or used + cost > budget):
+            if parts and (name in parts or not fits({**parts, name: piece})):
                 yield parts
-                parts, used = {}, 0
+                parts = {}
             parts[name] = piece
-            used += cost
     if parts:
         yield parts
 
@@ -167,29 +186,33 @@ async def proofread(fields: dict[str, str], disconnected: Callable[[], Awaitable
     if not fields:
         return []
     with config.model_settings_scope() as settings:
-        if not settings.api_key:
-            raise HTTPException(503, "Для проверки русского языка настройте модель протоколов в админке.")
-        suggestions = []
-        try:
-            async with make_client(settings.api_key, timeout=90).with_options(max_retries=0) as client:
-                for parts in batches(fields):
-                    if await disconnected():
-                        return []
-                    options = dict(
-                        model=settings.chat_model, temperature=0, max_tokens=min(context_budget.output_tokens(), 4096),
-                        messages=[{"role": "system", "content": PROMPT},
-                                  {"role": "user", "content": json.dumps(parts, ensure_ascii=False)}], **_chat_kwargs())
-                    try:
-                        reply = await client.chat.completions.create(**options, response_format={"type": "json_object"})
-                    except BadRequestError as exc:
-                        if not json_format_unsupported(exc):
-                            raise
-                        reply = await client.chat.completions.create(**options)
-                    if not reply.choices or reply.choices[0].finish_reason == "length":
-                        raise ValueError("incomplete")
-                    suggestions.extend(proposals(reply.choices[0].message.content or "", parts, fields))
-        except OpenAIError as exc:
-            raise HTTPException(502, "Модель не выполнила проверку. Повторите попытку или сохраните текст вручную.") from exc
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(502, "Не удалось прочитать предложения модели. Попробуйте проверить текст ещё раз.") from exc
+        async with llm_metrics.operation_scope("proofread"):
+            if not settings.api_key:
+                raise HTTPException(503, "Для проверки русского языка настройте модель протоколов в админке.")
+            suggestions = []
+            try:
+                async with make_client(settings.api_key, timeout=90).with_options(max_retries=0) as client:
+                    for parts in batches(fields):
+                        if await disconnected():
+                            return []
+                        options = dict(
+                            model=settings.chat_model, temperature=0, max_tokens=_output_limit(),
+                            messages=[{"role": "system", "content": PROMPT},
+                                      {"role": "user", "content": json.dumps(parts, ensure_ascii=False)}], **_chat_kwargs())
+                        try:
+                            reply = await llm_metrics.completion(client, phase="proofread", **options,
+                                                                 response_format={"type": "json_object"})
+                        except BadRequestError as exc:
+                            if not json_format_unsupported(exc):
+                                raise
+                            reply = await llm_metrics.completion(client, phase="proofread", retry_reason="json_fallback", **options)
+                        failure = llm_failure.classify_response(reply, llm_failure.finish_reason(reply))
+                        if failure["error_kind"] != "none":
+                            raise llm_failure.ModelResponseError(failure)
+                        with llm_metrics.validation_scope(phase="proofread"):
+                            suggestions.extend(proposals(reply.choices[0].message.content or "", parts, fields))
+            except OpenAIError as exc:
+                raise HTTPException(502, "Модель не выполнила проверку. Повторите попытку или сохраните текст вручную.") from exc
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(502, "Не удалось прочитать предложения модели. Попробуйте проверить текст ещё раз.") from exc
     return suggestions

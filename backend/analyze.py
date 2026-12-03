@@ -13,7 +13,7 @@ from typing import Any, Literal
 from openai import APIStatusError, AsyncOpenAI, BadRequestError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from . import config, prompts, calendar_service, context_budget, llm_metrics, llm_failure, protocol_checkpoint, protocol_quality
+from . import config, control, prompts, calendar_service, context_budget, llm_metrics, llm_failure, protocol_checkpoint, protocol_quality
 from .performance import stage_timer
 from .background import run_sync
 from .speakers import has_timestamps
@@ -147,7 +147,33 @@ class StoredProtocolResult(ProtocolResult):
     summary_format: Literal["plain", "markdown"] = "plain"
 
 
-class PartialProtocolResult(ProtocolResult):
+class GeneratedProtocolMinutes(ProtocolMinutes):
+    agenda: list[ProtocolTopic]
+    next_meeting: str | None
+
+
+class GeneratedProtocolResult(ProtocolResult):
+    """Require the promised LLM response, without breaking legacy stored data."""
+
+    title: str
+    language: str
+    participants: list[str]
+    date_hint: str | None
+    summary: str
+    key_points: list[str]
+    decisions: list[str]
+    action_items: list[ProtocolAction]
+    mom: GeneratedProtocolMinutes
+
+    @field_validator("title", "language", "summary")
+    @classmethod
+    def require_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Обязательное поле ответа модели пустое")
+        return value
+
+
+class PartialProtocolResult(GeneratedProtocolResult):
     # Explicit even when empty: every part must check for later corrections.
     revision_events: list[protocol_quality.RevisionEvent]
 
@@ -170,7 +196,7 @@ def _parse_result(raw: str, *, partial: bool = False) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError("Модель вернула не объект")
     try:
-        model = PartialProtocolResult if partial else ProtocolResult
+        model = PartialProtocolResult if partial else GeneratedProtocolResult
         return deduplicate(model.model_validate(data).model_dump())
     except ValidationError as exc:
         if partial:
@@ -682,6 +708,12 @@ async def analyze_long_transcript(
     )
 
     async def ask(phase: str, prompt: str, retry_reason: str = "none", *, core: str = "") -> dict:
+        def check_stopped():
+            meeting_id = getattr(cache, "meeting_id", None)
+            if meeting_id and control.is_stopped(meeting_id):
+                raise control.ProcessingStopped()
+
+        check_stopped()
         llm_metrics.forget_last_call()
         partial = phase == "protocol_part"
 
@@ -690,6 +722,7 @@ async def analyze_long_transcript(
                 result["revision_events"] = protocol_quality.validate_revision_events(result["revision_events"], core)
             return result
         saved = await cache.get(phase, prompt)
+        check_stopped()
         if saved:
             state = saved.get("state")
             if state == "output_split":
@@ -705,7 +738,7 @@ async def analyze_long_transcript(
             if state == "result":
                 try:
                     with stage_timer("protocol_checkpoint_hit"):
-                        model = PartialProtocolResult if partial else ProtocolResult
+                        model = PartialProtocolResult if partial else GeneratedProtocolResult
                         result = validate(model.model_validate(saved.get("result")).model_dump())
                         llm_metrics.event("checkpoint", phase=phase, strategy="cache_result")
                         return result
@@ -715,6 +748,7 @@ async def analyze_long_transcript(
             with llm_metrics.request_scope(phase, retry_reason):
                 result = await analyze_transcript(client, prompt, title_hint, system_prompt=system_prompt,
                                                   partial=partial)
+                check_stopped()
         except APIStatusError as exc:
             if context_budget.context_rejected(exc):
                 raise ProtocolContextLimit() from exc
@@ -817,4 +851,4 @@ async def analyze_long_transcript(
             chat_kwargs=_chat_kwargs(), format_unsupported=json_format_unsupported,
             system_prompt=system_prompt, roster=roster,
         )
-        return _with_sources(ProtocolResult.model_validate(result).model_dump(), allowed)
+        return _with_sources(GeneratedProtocolResult.model_validate(result).model_dump(), allowed)

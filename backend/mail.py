@@ -231,8 +231,16 @@ def complete_protocol(meeting: dict, **fields) -> None:
         )
         # Publish and discard recovery state in the same transaction.
         conn.execute("DELETE FROM protocol_checkpoints WHERE meeting_id=?", (meeting_id,))
-        removed = store.prune_user_meetings(user_id, connection=conn) if user_id else []
-    retention.remove_pruned(removed)
+        conn.execute("DELETE FROM meeting_reprocessing_snapshot WHERE meeting_id=?", (meeting_id,))
+        # Rebuilding an older meeting (or finishing an older imported transcript)
+        # must not prune the result in the transaction that just published it.
+        removed = store.prune_user_meetings(user_id, connection=conn, protect_id=meeting_id) if user_id else []
+    try:
+        retention.remove_pruned(removed)
+    except Exception:
+        # Publication has already committed. Cleanup is durably queued and
+        # retried by its worker; its failure must not downgrade this protocol.
+        log.warning("Не удалось завершить очистку архива после сохранения протокола")
 
 
 def queue_protocol_mail(conn, meeting: dict, packet: ProtocolMail, recipients: list[str]) -> None:

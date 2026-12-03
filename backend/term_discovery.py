@@ -14,7 +14,7 @@ import secrets
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import config, glossary, known_term_forms, store, term_morphology
+from . import config, context_budget, glossary, known_term_forms, llm_failure, llm_metrics, store, term_morphology
 from .audio import audio_source
 
 log = logging.getLogger('mom.terms')
@@ -195,20 +195,50 @@ def validate_candidates(payload: dict, parts: list[dict]) -> list[dict]:
 async def extract(parts: list[dict]) -> list[dict]:
     from .analyze import make_client, _chat_kwargs, json_format_unsupported
     from openai import BadRequestError
-    key = config.get_api_key()
-    if not key: raise ValueError('Для анализа терминов настройте модель протоколов в админке')
-    async with make_client(key, timeout=45).with_options(max_retries=0) as client:
-        kwargs = dict(model=config.get_chat_model(), temperature=0, max_tokens=1800,
-                      messages=[{'role':'system','content':PROMPT}, {'role':'user','content':json.dumps(
-                          [{'turn':p['id'],'text':p['text']} for p in parts], ensure_ascii=False)}], **_chat_kwargs())
-        try:
-            result = await client.chat.completions.create(**kwargs, response_format={'type':'json_object'})
-        except BadRequestError as exc:
-            if not json_format_unsupported(exc): raise
-            result = await client.chat.completions.create(**kwargs)
-    text = (result.choices[0].message.content or '').strip()
-    if text.startswith('```'): text = re.sub(r'^```(?:json)?\s*|\s*```$', '', text)
-    return validate_candidates(json.loads(text), parts)
+    with config.model_settings_scope() as settings:
+        async with llm_metrics.operation_scope("term_discovery"):
+            if not settings.api_key: raise ValueError('Для анализа терминов настройте модель протоколов в админке')
+            count = context_budget.token_counter()
+            limits = config.get_protocol_limits()
+            output = min(1800, limits.output_tokens, limits.context_tokens // 4)
+            budget = limits.context_tokens - output - count(PROMPT) - 256
+
+            def payload(rows):
+                return json.dumps([{'turn':p['id'],'text':p['text']} for p in rows], ensure_ascii=False)
+
+            # Original parts are bounded to 1,200 characters. Group only whole parts
+            # that fit the actual profile; never drop text to make a request fit.
+            batches, batch = [], []
+            for part in parts:
+                if count(payload([part])) > budget:
+                    raise ValueError('Фрагмент поиска терминов не помещается в контекст модели. Увеличьте лимит контекста')
+                if batch and count(payload([*batch, part])) > budget:
+                    batches.append(batch)
+                    batch = []
+                batch.append(part)
+            if batch:
+                batches.append(batch)
+            found = {}
+            async with make_client(settings.api_key, timeout=45).with_options(max_retries=0) as client:
+                for batch in batches:
+                    kwargs = dict(model=settings.chat_model, temperature=0, max_tokens=output,
+                                  messages=[{'role':'system','content':PROMPT}, {'role':'user','content':payload(batch)}],
+                                  **_chat_kwargs())
+                    try:
+                        result = await llm_metrics.completion(client, phase='term_discovery', **kwargs,
+                                                              response_format={'type':'json_object'})
+                    except BadRequestError as exc:
+                        if not json_format_unsupported(exc): raise
+                        result = await llm_metrics.completion(client, phase='term_discovery', retry_reason='json_fallback', **kwargs)
+                    failure = llm_failure.classify_response(result, llm_failure.finish_reason(result))
+                    if failure['error_kind'] != 'none':
+                        raise llm_failure.ModelResponseError(failure)
+                    with llm_metrics.validation_scope(phase='term_discovery'):
+                        text = (result.choices[0].message.content or '').strip()
+                        if text.startswith('```'): text = re.sub(r'^```(?:json)?\s*|\s*```$', '', text)
+                        for item in validate_candidates(json.loads(text), batch):
+                            found.setdefault((item['variant'], item['turn'], item.get('name_context')), item)
+            return list(found.values())
 
 
 def settings(enabled: bool, run_time: str, max_batches: int, actor: str):
