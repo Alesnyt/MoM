@@ -13,7 +13,7 @@ from typing import Any, Literal
 from openai import APIStatusError, AsyncOpenAI, BadRequestError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from . import config, prompts, calendar_service, context_budget, llm_metrics, protocol_checkpoint
+from . import config, prompts, calendar_service, context_budget, llm_metrics, protocol_checkpoint, protocol_quality
 from .performance import stage_timer
 from .background import run_sync
 from .speakers import has_timestamps
@@ -147,7 +147,12 @@ class StoredProtocolResult(ProtocolResult):
     summary_format: Literal["plain", "markdown"] = "plain"
 
 
-def _parse_result(raw: str) -> dict[str, Any]:
+class PartialProtocolResult(ProtocolResult):
+    # Explicit even when empty: every part must check for later corrections.
+    revision_events: list[protocol_quality.RevisionEvent]
+
+
+def _parse_result(raw: str, *, partial: bool = False) -> dict[str, Any]:
     text = (raw or "").strip()
     if text.startswith("```"):
         text = text.strip("`")
@@ -165,8 +170,11 @@ def _parse_result(raw: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError("Модель вернула не объект")
     try:
-        return deduplicate(ProtocolResult.model_validate(data).model_dump())
+        model = PartialProtocolResult if partial else ProtocolResult
+        return deduplicate(model.model_validate(data).model_dump())
     except ValidationError as exc:
+        if partial:
+            raise protocol_quality.ProtocolQualityError() from None
         fields = ", ".join(".".join(map(str, error["loc"])) for error in exc.errors())
         raise ValueError(f"Неверная структура протокола от модели: {fields}") from None
 
@@ -388,6 +396,7 @@ MAX_PROTOCOL_RECOVERY_SPLITS = 128
 
 async def analyze_transcript(
     client: AsyncOpenAI, transcript: str, title_hint: str | None, *, system_prompt: str | None = None,
+    partial: bool = False,
 ) -> dict[str, Any]:
     system_prompt = system_prompt if system_prompt is not None else prompts.snapshot()["protocol_prompt"]
     model = config.get_chat_model()
@@ -425,7 +434,7 @@ async def analyze_transcript(
     if getattr(response.choices[0], "finish_reason", None) == "length":
         raise ProtocolOutputLimit()
     content = response.choices[0].message.content or "{}"
-    return _parse_result(content)
+    return _parse_result(content, partial=partial)
 
 
 _TURN_ID = re.compile(r"^\[реплика (\d+)\] ", re.MULTILINE)
@@ -435,11 +444,46 @@ _SOURCE_INSTRUCTIONS = (
     "В каждом поручении добавь source_turns с номерами реплик. "
     "Ссылайся на явное согласие или назначение, а при отсутствии подтверждения оставь список пустым.\n\n"
 )
-_MERGE_INSTRUCTIONS = (
-    "Объедини промежуточные протоколы в один итоговый JSON. Удали смысловые дубли. "
-    "Сохрани каждое отдельное решение и поручение с его исполнителем, сроком и номерами исходных реплик. "
-    "Для decision_sources используй точный текст итоговых решений. Не придумывай новые номера.\n\n"
+_CHRONOLOGY_INSTRUCTIONS = (
+    "Учитывай хронологию: в итогах только действующие решения и поручения, не отменённые или заменённые позднее.\n\n"
 )
+_PART_INSTRUCTIONS = (
+    "Это фрагмент встречи. Извлекай пункты из ОСНОВНОГО текста, соседние реплики только для понимания. "
+    "Верни обычный JSON протокола и обязательный массив revision_events (даже пустой): "
+    '[{"turn":номер реплики или null,"quote":"дословная цитата"}]. '
+    "Запиши каждую явную отмену, замену решения, исполнителя или срока из основного текста, "
+    "даже если прежний пункт не попал в этот фрагмент. Не выдумывай цитаты.\n\n"
+)
+
+def _neighbour_context(previous: str, following: str, core: str, budget: int, count) -> str:
+    """Whole adjacent turns only, never replace/truncate the primary fragment."""
+    remaining = min(512, max(0, budget - count(core)))
+    if remaining < 128:
+        return ""
+    core_ids = set(_TURN_ID.findall(core))
+    selected = []
+    for name, source, reverse in (("До фрагмента", previous, True), ("После фрагмента", following, False)):
+        if not source:
+            continue
+        lines = source.splitlines(keepends=True)
+        # Only include numbered complete neighbouring turns. A long split
+        # turn shares its source ID with the core and is not a new neighbour.
+        lines = list(reversed(lines)) if reverse else lines
+        found = []
+        allowance = remaining // (2 if previous and following else 1)
+        for line in lines:
+            match = _TURN_ID.match(line)
+            if not match or match.group(1) in core_ids:
+                break
+            ordered = [line, *found] if reverse else [*found, line]
+            if count(name + ":\\n" + "".join(ordered)) > allowance:
+                break
+            found = ordered
+        if found:
+            selected.append(name + ":\n" + "".join(found))
+    prefix = "\n".join(selected)
+    return ("Соседний контекст (только справка):\n" + prefix + "\nОСНОВНОЙ текст:\n") if prefix and count(prefix) + 100 <= remaining else ""
+
 
 
 def _transcript_chunks(transcript: str, budget: int, count=context_budget.estimate_tokens) -> list[str]:
@@ -567,7 +611,7 @@ async def analyze_long_transcript(
     context = config.get_protocol_limits().context_tokens
     budget = (context - context_budget.output_tokens() - 256 - count(system_prompt)
               - count(title_hint or "")
-              - max(count(_SOURCE_INSTRUCTIONS), count(_MERGE_INSTRUCTIONS)))
+              - count(_SOURCE_INSTRUCTIONS) - count(_CHRONOLOGY_INSTRUCTIONS))
     roster = calendar_service.context_text(meeting_context, max_bytes=min(5000, max(0, budget // 5)))
     budget -= count(roster)
     if corporate_terms:
@@ -602,11 +646,16 @@ async def analyze_long_transcript(
             budget -= count(roles_context)
     if budget < 256:
         raise ValueError("Промпт не помещается в окно контекста. Проверьте PROTOCOL_CONTEXT_TOKENS, настройте локальный токенизатор или сократите промпт.")
+    single_budget = budget
+    # Allow the whole transcript first; reserve part-only instructions and
+    # neighbour context only when splitting really becomes necessary.
+    part_budget = budget - count(_PART_INSTRUCTIONS) - 64
     cache = await protocol_checkpoint.open_checkpoint(
         transcript, title_hint, system_prompt, roster, budget, context_budget.output_tokens(),
     )
 
     async def ask(phase: str, prompt: str, retry_reason: str = "none") -> dict:
+        partial = phase == "protocol_part"
         saved = await cache.get(phase, prompt)
         if saved:
             state = saved.get("state")
@@ -621,12 +670,14 @@ async def analyze_long_transcript(
             if state == "result":
                 try:
                     with stage_timer("protocol_checkpoint_hit"):
-                        return ProtocolResult.model_validate(saved.get("result")).model_dump()
+                        model = PartialProtocolResult if partial else ProtocolResult
+                        return model.model_validate(saved.get("result")).model_dump()
                 except ValidationError:
                     log.warning("Промежуточный протокол не прошёл проверку структуры")
         try:
             with llm_metrics.request_scope(phase, retry_reason):
-                result = await analyze_transcript(client, prompt, title_hint, system_prompt=system_prompt)
+                result = await analyze_transcript(client, prompt, title_hint, system_prompt=system_prompt,
+                                                  partial=partial)
         except BadRequestError as exc:
             if context_budget.context_rejected(exc):
                 raise ProtocolContextLimit() from exc
@@ -634,11 +685,17 @@ async def analyze_long_transcript(
         await cache.put(phase, prompt, {"state": "result", "result": result})
         return result
 
-    chunks = _transcript_chunks(transcript, budget, count)
+    if count(transcript) <= single_budget:
+        chunks = [transcript]
+    else:
+        if part_budget < 256:
+            raise ProtocolContextLimit()
+        chunks = _transcript_chunks(transcript, part_budget - min(512, part_budget // 10), count)
     pending = deque((chunk, 0, "none") for chunk in chunks)
     total = len(chunks)
     recovery_splits = 0
     parts = []
+    previous = ""
     allowed: set[int] = set()
     while pending:
         chunk, depth, retry_reason = pending.popleft()
@@ -647,9 +704,13 @@ async def analyze_long_transcript(
             await run_sync(on_part, index, total)
         sources = {int(value) for value in _TURN_ID.findall(chunk)}
         allowed.update(sources)
-        intro = f"Это часть {index} из {total}. Составь промежуточный протокол.\n\n" if total > 1 else ""
-        prompt = roster + intro + (_SOURCE_INSTRUCTIONS if sources else "") + chunk
-        phase = "protocol_part" if total > 1 else "protocol"
+        partial = total > 1
+        intro = f"Это часть {index} из {total}.\n\n" if partial else ""
+        neighbours = _neighbour_context(previous, pending[0][0] if pending else "", chunk, part_budget, count) if partial else ""
+        visible_sources = sources | {int(value) for value in _TURN_ID.findall(neighbours)}
+        prompt = (roster + intro + _CHRONOLOGY_INSTRUCTIONS + (_PART_INSTRUCTIONS if partial else "")
+                  + (_SOURCE_INSTRUCTIONS if visible_sources else "") + neighbours + chunk)
+        phase = "protocol_part" if partial else "protocol"
         try:
             summary = await ask(phase, prompt, retry_reason)
         except (ProtocolContextLimit, ProtocolOutputLimit) as exc:
@@ -659,7 +720,10 @@ async def analyze_long_transcript(
             # Never parse/publish a truncated completion, even if it is valid JSON.
             if depth >= MAX_PROTOCOL_SPLIT_DEPTH or count(chunk) <= 128 or recovery_splits >= MAX_PROTOCOL_RECOVERY_SPLITS:
                 raise
-            smaller = _transcript_chunks(chunk, max(64, count(chunk) // 2), count)
+            if part_budget < 256:
+                raise
+            smaller = _transcript_chunks(chunk, min(part_budget - min(512, part_budget // 10),
+                                                     max(64, count(chunk) // 2)), count)
             if len(smaller) < 2:
                 raise
             total += len(smaller) - 1
@@ -672,41 +736,22 @@ async def analyze_long_transcript(
                     pass
             log.info("Лимит модели (%s): делю фрагмент на %s частей", reason, len(smaller))
             continue
-        parts.append(_with_sources(summary, sources))
+        if partial:
+            summary["revision_events"] = protocol_quality.validate_revision_events(summary["revision_events"], chunk)
+        parts.append(_with_sources(summary, visible_sources))
+        previous = chunk
 
-    while len(parts) > 1:
-        merged = []
-        cursor = 0
-        while cursor < len(parts):
-            group = [parts[cursor]]
-            cursor += 1
-            while cursor < len(parts):
-                candidate = json.dumps([*group, parts[cursor]], ensure_ascii=False, separators=(",", ":"))
-                if count(candidate) > budget:
-                    break
-                group.append(parts[cursor])
-                cursor += 1
-            if len(group) == 1:
-                merged.append(group[0])
-                continue
-            if on_part:
-                await run_sync(on_part, total, total)
-            payload = json.dumps(group, ensure_ascii=False, separators=(",", ":"))
-            merge_prompt = roster + _MERGE_INSTRUCTIONS + payload
-            try:
-                result = await ask("protocol_merge", merge_prompt)
-            except (ProtocolContextLimit, ProtocolOutputLimit) as exc:
-                # All intermediate results are complete. A local merge avoids
-                # losing decisions/tasks or retrying the same oversized JSON.
-                await cache.put("protocol_merge", merge_prompt, {
-                    "state": "output_split" if isinstance(exc, ProtocolOutputLimit) else "context_split",
-                })
-                log.info("Лимит модели при объединении: использую локальное объединение")
-                with stage_timer("protocol_merge_local"):
-                    return _with_sources(_merge_locally(parts), allowed)
-            merged.append(_with_sources(_retain_grounded_items(_with_sources(result, allowed), group), allowed))
-        if len(merged) == len(parts):
-            with stage_timer("protocol_merge_local"):
-                return _with_sources(_merge_locally(merged), allowed)
-        parts = merged
-    return parts[0]
+    if len(parts) == 1:
+        with stage_timer("protocol_full"):
+            return parts[0]
+    # Global review sees the ordered fragment summaries, all candidate
+    # decisions/tasks and actual cited evidence. A failed review is not a
+    # publishable protocol; validated checkpoints allow the user to retry.
+    with stage_timer("protocol_split"):
+        combined = _with_sources(_merge_locally(parts), allowed)
+        combined.pop("revision_events", None)
+        result = await protocol_quality.reconcile(
+            client, transcript, parts, combined, cache, count,
+            chat_kwargs=_chat_kwargs(), format_unsupported=json_format_unsupported,
+        )
+        return _with_sources(ProtocolResult.model_validate(result).model_dump(), allowed)

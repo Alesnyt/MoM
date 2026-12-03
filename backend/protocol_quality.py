@@ -34,7 +34,7 @@ REVIEW_SYSTEM = (
 )
 REVIEW_SCHEMA = (
     'Обязательные поля: {"status":"complete"|"needs_review","reviewed_count":число всех проверенных кандидатов,'
-    '"superseded":[{"id":"D1 или A1","kind":"cancelled"|"replaced","replacement_id":null|"D2",'
+    '"reviewed_ids":["все ID кандидатов по одному разу"],"superseded":[{"id":"D1 или A1","kind":"cancelled"|"replaced","replacement_id":null|"D2",'
     '"later_turn":номер или null,"later_quote":"точная цитата из транскрипта",'
     '"earlier_quote":"точная более ранняя цитата, если нет ссылок, иначе null"}]}. '
     "Даже если отмен нет, верни пустой массив. Не включай незаменённые пункты в superseded."
@@ -77,6 +77,7 @@ class Supersession(_Strict):
 class ReviewResult(_Strict):
     status: str
     reviewed_count: int = Field(ge=0)
+    reviewed_ids: list[str]
     superseded: list[Supersession]
 
 
@@ -154,6 +155,8 @@ def validated_supersessions(data: dict, ledger: list[dict], transcript: str) -> 
     if review.status != "complete" or review.reviewed_count != len(ledger):
         raise ProtocolQualityError()
     by_id = {item["id"]: item for item in ledger}
+    if len(review.reviewed_ids) != len(by_id) or set(review.reviewed_ids) != set(by_id):
+        raise ProtocolQualityError()
     turns = _turn_text(transcript)
     removed = set()
     replacements = set()
@@ -180,7 +183,7 @@ def validated_supersessions(data: dict, ledger: list[dict], transcript: str) -> 
             replacement = by_id.get(entry.replacement_id)
             if not replacement or replacement["id"] == entry.id or replacement["type"] != candidate["type"]:
                 raise ProtocolQualityError()
-            if candidate["turns"] and (not replacement["turns"] or max(replacement["turns"]) <= max(candidate["turns"])):
+            if candidate["turns"] and (entry.later_turn not in replacement["turns"] or max(replacement["turns"]) <= max(candidate["turns"])):
                 raise ProtocolQualityError()
             replacements.add(replacement["id"])
         elif entry.replacement_id is not None:
@@ -231,7 +234,7 @@ def _payload(ledger: list[dict], parts: list[dict], transcript: str, *, compact:
     data["source"] = {}
     base = render()
     if not fits(base):
-        raise ProtocolQualityError()
+        raise _ReviewLimit()
     # All candidates and all extracted revision quotes remain in the prompt.
     # Add original turn text in priority order, within the actual budget.
     turn_text = _turn_text(transcript)
@@ -253,7 +256,7 @@ def _payload(ledger: list[dict], parts: list[dict], transcript: str, *, compact:
         data["source"].pop(next(reversed(data["source"])))
         message = render()
     if not fits(message):
-        raise ProtocolQualityError()
+        raise _ReviewLimit()
     return message
 
 

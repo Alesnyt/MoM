@@ -51,18 +51,19 @@ STAGES = frozenset({
     "name_review", "protocol", "result_save", "whisper_model_load", "gigaam_model_load",
     "diarization_model_load", "diarization_audio_load", "diarization_inference",
     "transcript_validate", "transcript_save", "protocol_checkpoint_hit",
-    "protocol_output_split", "protocol_merge_local",
+    "protocol_output_split", "protocol_merge_local", "protocol_full", "protocol_split",
+    "protocol_review", "protocol_review_output_split",
 })
 ERROR_STAGES = STAGES | {"setup", "worker", "unknown"}
 ERROR_CODES = frozenset({
     "unknown", "missing_key", "missing_recording", "disk_space", "empty_transcript",
-    "output_limit", "context_limit", "invalid_json", "invalid_result", "invalid_data",
+    "output_limit", "context_limit", "quality_review", "invalid_json", "invalid_result", "invalid_data",
     "storage_error", "audio_error", "io_error", "memory_error", "timeout",
     "connection", "rate_limit", "auth", "server", "request", "other",
 })
 PHASES = frozenset({"audio", "protocol", "upload"})
 STATUSES = frozenset({"running", "review", "done", "error", "cancelled", "interrupted", "uploaded", "unknown"})
-LLM_PHASES = frozenset({"protocol", "protocol_part", "protocol_merge", "name_review"})
+LLM_PHASES = frozenset({"protocol", "protocol_part", "protocol_merge", "protocol_review", "name_review"})
 LLM_NUMBERS = frozenset({
     "seconds", "input_chars", "input_messages", "prompt_tokens", "completion_tokens", "total_tokens",
     "reasoning_tokens", "cached_tokens", "http_status", "sdk_attempts", "http_attempts", "ttft_seconds", "max_tokens",

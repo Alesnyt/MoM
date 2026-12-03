@@ -13,7 +13,7 @@ from typing import Any
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 
-from . import diagnostics, disk, remote_asr, store, protocol_checkpoint
+from . import diagnostics, disk, remote_asr, store, protocol_checkpoint, protocol_quality
 from .background import run_sync
 from .name_review import review_names
 from .analyze import (
@@ -44,6 +44,8 @@ class EmptyTranscript(RuntimeError):
 
 
 def _failure_code(exc: Exception, stage: str) -> str:
+    if isinstance(exc, protocol_quality.ProtocolQualityError):
+        return "quality_review"
     if isinstance(exc, ProtocolOutputLimit):
         return "output_limit"
     if isinstance(exc, ProtocolContextLimit):
@@ -601,7 +603,7 @@ async def _transcribe_parts(recognize, audio_path: Path, meeting_id: str, progre
 
 
 def public_error(exc: BaseException) -> str:
-    if isinstance(exc, (ProtocolOutputLimit, ProtocolContextLimit)):
+    if isinstance(exc, (ProtocolOutputLimit, ProtocolContextLimit, protocol_quality.ProtocolQualityError)):
         return str(exc)
     if isinstance(exc, EmptyTranscript):
         return "В записи нет распознанной речи"
