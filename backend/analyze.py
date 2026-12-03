@@ -13,7 +13,7 @@ from typing import Any, Literal
 from openai import APIStatusError, AsyncOpenAI, BadRequestError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from . import config, prompts, calendar_service, context_budget, llm_metrics, protocol_checkpoint, protocol_quality
+from . import config, prompts, calendar_service, context_budget, llm_metrics, llm_failure, protocol_checkpoint, protocol_quality
 from .performance import stage_timer
 from .background import run_sync
 from .speakers import has_timestamps
@@ -174,7 +174,7 @@ def _parse_result(raw: str, *, partial: bool = False) -> dict[str, Any]:
         return deduplicate(model.model_validate(data).model_dump())
     except ValidationError as exc:
         if partial:
-            raise protocol_quality.ProtocolQualityError() from None
+            raise protocol_quality.ProtocolQualityError("invalid_schema") from None
         fields = ", ".join(".".join(map(str, error["loc"])) for error in exc.errors())
         raise ValueError(f"Неверная структура протокола от модели: {fields}") from None
 
@@ -400,7 +400,7 @@ async def analyze_transcript(
 ) -> dict[str, Any]:
     system_prompt = system_prompt if system_prompt is not None else prompts.snapshot()["protocol_prompt"]
     model = config.get_chat_model()
-    log.info("llm model=%s символов %s", model, len(transcript))
+    log.info("llm protocol chars=%s", len(transcript))
     user = "Транскрипт встречи:\n\n" + transcript
     if title_hint:
         user = f"Предложенный заголовок (можно уточнить): {title_hint}\n\n" + user
@@ -419,7 +419,7 @@ async def analyze_transcript(
     except BadRequestError as exc:
         if not json_format_unsupported(exc):
             raise
-        log.warning("llm model=%s без json_object, повтор запроса", model)
+        log.warning("llm: провайдер не поддерживает json_object, повтор запроса")
         response = await llm_metrics.completion(client,
             retry_reason="json_fallback",
             model=model,
@@ -431,17 +431,15 @@ async def analyze_transcript(
             ],
             **_chat_kwargs(),
         )
-    if not response.choices:
-        raise protocol_quality.ProtocolQualityError()
-    finish = getattr(response.choices[0], "finish_reason", None)
-    if finish == "length":
+    failure = llm_failure.classify_response(response, llm_failure.finish_reason(response))
+    if failure["failure_reason"] == "generation_truncated":
         raise ProtocolOutputLimit()
-    if finish not in (None, "stop"):
-        raise protocol_quality.ProtocolQualityError()
-    content = response.choices[0].message.content or ""
-    if not content.strip():
-        raise protocol_quality.ProtocolQualityError()
-    return _parse_result(content, partial=partial)
+    if failure["error_kind"] == "context_limit":
+        raise ProtocolContextLimit()
+    if failure["error_kind"] != "none":
+        raise llm_failure.ModelResponseError(failure)
+    with llm_metrics.validation_scope():
+        return _parse_result(response.choices[0].message.content, partial=partial)
 
 
 _TURN_ID = re.compile(r"^\[реплика (\d+)\] ", re.MULTILINE)
@@ -615,7 +613,9 @@ async def analyze_long_transcript(
     meeting_context: dict | None = None,
 ) -> dict[str, Any]:
     system_prompt = prompts.snapshot()["protocol_prompt"]
+    llm_metrics.forget_last_call()
     count = context_budget.token_counter()
+    token_method = "conservative" if count is context_budget.estimate_tokens else "local_tokenizer"
     # All deductions and chunk/merge checks use the same token counter. Reserve
     # output plus chat framing, title wrappers, part numbers and JSON fallback.
     context = config.get_protocol_limits().context_tokens
@@ -654,17 +654,35 @@ async def analyze_long_transcript(
             roles_context = header + "[" + ", ".join(entries) + "]\n\n"
             roster += roles_context
             budget -= count(roles_context)
+    transcript_tokens = count(transcript)
+    output_budget = context_budget.output_tokens()
+    part_budget = budget - count(_PART_INSTRUCTIONS) - 64
+    planned_input = context - output_budget - 256 - budget + transcript_tokens
+    plan = {
+        "configured_context_tokens": context, "configured_output_tokens": output_budget,
+        "max_tokens": output_budget, "framing_reserve_tokens": 256, "token_count_method": token_method,
+        "transcript_chars": len(transcript), "transcript_tokens_estimate": transcript_tokens,
+        "estimated_input_tokens": planned_input, "estimated_request_tokens": planned_input + output_budget,
+        "estimated_context_overflow_tokens": max(0, planned_input + output_budget + 256 - context),
+        "available_input_tokens": max(0, budget), "available_part_tokens": max(0, part_budget),
+    }
+    def local_limit():
+        llm_metrics.event("local_limit", phase="protocol", strategy="protocol_budget_exceeded",
+                          failure_origin="local_preflight", failure_reason="local_input_budget_exceeded",
+                          error_kind="context_limit", limit_side="context_total", limit_evidence="local_estimate", **plan)
+
     if budget < 256:
+        local_limit()
         raise ValueError("Промпт не помещается в окно контекста. Проверьте PROTOCOL_CONTEXT_TOKENS, настройте локальный токенизатор или сократите промпт.")
     single_budget = budget
     # Allow the whole transcript first; reserve part-only instructions and
     # neighbour context only when splitting really becomes necessary.
-    part_budget = budget - count(_PART_INSTRUCTIONS) - 64
     cache = await protocol_checkpoint.open_checkpoint(
         transcript, title_hint, system_prompt, roster, budget, context_budget.output_tokens(),
     )
 
     async def ask(phase: str, prompt: str, retry_reason: str = "none", *, core: str = "") -> dict:
+        llm_metrics.forget_last_call()
         partial = phase == "protocol_part"
 
         def validate(result: dict) -> dict:
@@ -675,10 +693,12 @@ async def analyze_long_transcript(
         if saved:
             state = saved.get("state")
             if state == "output_split":
+                llm_metrics.event("checkpoint", phase=phase, strategy="cache_split", limit_side="output")
                 with stage_timer("protocol_checkpoint_hit"):
                     pass
                 raise ProtocolOutputLimit()
             if state == "context_split":
+                llm_metrics.event("checkpoint", phase=phase, strategy="cache_split", limit_side="context_total")
                 with stage_timer("protocol_checkpoint_hit"):
                     pass
                 raise ProtocolContextLimit()
@@ -686,27 +706,38 @@ async def analyze_long_transcript(
                 try:
                     with stage_timer("protocol_checkpoint_hit"):
                         model = PartialProtocolResult if partial else ProtocolResult
-                        return validate(model.model_validate(saved.get("result")).model_dump())
+                        result = validate(model.model_validate(saved.get("result")).model_dump())
+                        llm_metrics.event("checkpoint", phase=phase, strategy="cache_result")
+                        return result
                 except (ValidationError, protocol_quality.ProtocolQualityError):
                     log.warning("Промежуточный протокол не прошёл проверку структуры")
         try:
             with llm_metrics.request_scope(phase, retry_reason):
                 result = await analyze_transcript(client, prompt, title_hint, system_prompt=system_prompt,
                                                   partial=partial)
-        except BadRequestError as exc:
+        except APIStatusError as exc:
             if context_budget.context_rejected(exc):
                 raise ProtocolContextLimit() from exc
             raise
-        result = validate(result)
+        if partial:
+            with llm_metrics.validation_scope(phase=phase, error_code="invalid_evidence"):
+                result = validate(result)
         await cache.put(phase, prompt, {"state": "result", "result": result})
         return result
 
-    if count(transcript) <= single_budget:
+    if transcript_tokens <= single_budget:
         chunks = [transcript]
     else:
         if part_budget < 256:
+            local_limit()
             raise ProtocolContextLimit()
-        chunks = _transcript_chunks(transcript, part_budget - min(512, part_budget // 10), count)
+        try:
+            chunks = _transcript_chunks(transcript, part_budget - min(512, part_budget // 10), count)
+        except ValueError:
+            local_limit()
+            raise
+    llm_metrics.event("plan", phase="protocol", strategy="full" if len(chunks) == 1 else "split",
+                      planned_parts=len(chunks), **plan)
     pending = deque((chunk, 0, "none") for chunk in chunks)
     total = len(chunks)
     recovery_splits = 0
@@ -728,24 +759,40 @@ async def analyze_long_transcript(
                   + (_SOURCE_INSTRUCTIONS if visible_sources else "")
                   + (neighbours or ("ОСНОВНОЙ текст:\n" if partial else "")) + chunk)
         phase = "protocol_part" if partial else "protocol"
+        chunk_tokens = count(chunk)
+        details = {"part_index": index, "part_total": total, "split_depth": depth,
+                   "chunk_chars": len(chunk), "chunk_tokens_estimate": chunk_tokens,
+                   "overlap_chars": len(neighbours)}
         try:
-            summary = await ask(phase, prompt, retry_reason, core=chunk)
+            with llm_metrics.request_details(**details):
+                summary = await ask(phase, prompt, retry_reason, core=chunk)
         except (ProtocolContextLimit, ProtocolOutputLimit) as exc:
             output_limited = isinstance(exc, ProtocolOutputLimit)
             # Retry only the failed fragment. An output limit is different from
             # a provider context rejection, but both benefit from smaller input.
             # Never parse/publish a truncated completion, even if it is valid JSON.
-            if depth >= MAX_PROTOCOL_SPLIT_DEPTH or count(chunk) <= 128 or recovery_splits >= MAX_PROTOCOL_RECOVERY_SPLITS:
+            if (depth >= MAX_PROTOCOL_SPLIT_DEPTH or chunk_tokens <= 128
+                    or recovery_splits >= MAX_PROTOCOL_RECOVERY_SPLITS or part_budget < 256):
+                llm_metrics.event("recovery", phase=phase, link=True, strategy="retry_exhausted", **details)
                 raise
-            if part_budget < 256:
+            next_budget = min(part_budget - min(512, part_budget // 10), max(64, chunk_tokens // 2))
+            try:
+                smaller = _transcript_chunks(chunk, next_budget, count)
+            except ValueError:
+                llm_metrics.event("recovery", phase=phase, link=True, strategy="retry_exhausted",
+                                  new_chunk_token_budget=next_budget, **details)
                 raise
-            smaller = _transcript_chunks(chunk, min(part_budget - min(512, part_budget // 10),
-                                                     max(64, count(chunk) // 2)), count)
             if len(smaller) < 2:
+                llm_metrics.event("recovery", phase=phase, link=True, strategy="retry_exhausted",
+                                  new_chunk_token_budget=next_budget, **details)
                 raise
             total += len(smaller) - 1
             recovery_splits += 1
             reason = "output_split" if output_limited else "context_split"
+            llm_metrics.event("recovery", phase=phase, link=True,
+                              strategy="split_output" if output_limited else "split_input",
+                              retry_reason=reason, new_parts=len(smaller), planned_parts=total,
+                              new_chunk_token_budget=next_budget, **details)
             pending.extendleft((part, depth + 1, reason) for part in reversed(smaller))
             await cache.put(phase, prompt, {"state": reason})
             if output_limited:

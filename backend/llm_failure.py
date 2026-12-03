@@ -249,7 +249,47 @@ def classify_exception(exc: Exception, status: int | None = None) -> dict:
                 "failure_origin": "sdk", "limit_evidence": "exception_type"}
     details, raw = _details(getattr(exc, "body", None), code=getattr(exc, "code", None),
                             param=getattr(exc, "param", None), message=getattr(exc, "message", None) or str(exc))
-    return _classification(details, raw, status, origin="provider_http" if status is not None else "sdk")
+    origin = "provider_response" if status is not None and 200 <= status < 300 else "provider_http" if status is not None else "sdk"
+    return _classification(details, raw, status, origin=origin)
+
+
+def finish_reason(response: Any) -> str:
+    choices = field(response, "choices")
+    raw = field(choices[0], "finish_reason") if isinstance(choices, (list, tuple)) and choices else None
+    if raw is None:
+        return "unknown"
+    return raw if isinstance(raw, str) and raw in {"stop", "length", "tool_calls", "content_filter", "function_call"} else "other"
+
+
+def public_message(kind: str, reason: str = "") -> str:
+    if reason == "output_budget_rejected":
+        return "Провайдер отклонил заданный лимит ответа. Проверьте максимум выходных токенов модели в админке."
+    return {
+        "context_limit": "Запрос не помещается в контекст модели. Проверьте лимит контекста в админке.",
+        "output_limit": "Модель исчерпала лимит генерации ответа. Проверьте лимиты модели.",
+        "payload_limit": "Провайдер отклонил размер HTTP-запроса. Проверьте ограничение API.",
+        "model_unavailable": "Выбранная модель недоступна. Проверьте модель в админке.",
+        "model_refusal": "Модель отказалась формировать ответ или сработал фильтр провайдера.",
+        "empty_response": "Модель вернула пустой ответ. Повторите обработку.",
+        "unexpected_finish": "Модель завершила генерацию в неподдерживаемом режиме.",
+        "unsupported_parameter": "Провайдер не поддерживает параметр запроса. Проверьте настройки модели.",
+        "auth": "Провайдер отклонил запрос. Проверьте ключ в админке.",
+        "timeout": "Сервер не ответил вовремя. Повторите обработку.",
+        "rate_limit": "Провайдер временно ограничил запросы. Повторите позже.",
+        "connection": "Не удалось соединиться с моделью. Проверьте доступность API.",
+        "server": "Сервер модели вернул ошибку. Повторите обработку.",
+    }.get(kind, "Провайдер отклонил запрос. Подробности в диагностике.")
+
+
+class ModelResponseError(ValueError):
+    """Safe terminal error for an unusable response, including HTTP 200."""
+
+    def __init__(self, failure: dict):
+        kind = failure.get("error_kind")
+        self.kind = kind if isinstance(kind, str) and kind in ERROR_KINDS else "other"
+        reason = failure.get("failure_reason")
+        self.reason = reason if isinstance(reason, str) and reason in FAILURE_REASONS else "unknown"
+        super().__init__(public_message(self.kind, self.reason))
 
 
 def classify_response(response: Any, finish: str) -> dict:

@@ -530,10 +530,11 @@ def record_llm(phase: str, metrics: dict) -> None:
 
 def record_llm_event(metrics: dict) -> None:
     run = _current.get()
-    if run is None or not isinstance(metrics, dict) or metrics.get("phase") not in LLM_PHASES:
+    if run is None or not isinstance(metrics, dict):
         return
     try:
-        if metrics.get("event") not in llm_schema.ENUMS["event"]:
+        if (not isinstance(metrics.get("phase"), str) or metrics["phase"] not in LLM_PHASES
+                or not isinstance(metrics.get("event"), str) or metrics["event"] not in llm_schema.ENUMS["event"]):
             return
         record = _llm_record(run, metrics["phase"], metrics)
         with run.lock:

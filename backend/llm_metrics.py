@@ -151,7 +151,8 @@ def event(kind: str, *, phase: str | None = None, link: bool = False, **values: 
         current = _last.get() if link else None
         record = llm_schema.clean({
             **_trace(), **(_details.get() or {}),
-            **({"call_seq": current["call_seq"]} if current is not None else {}),
+            **({key: current[key] for key in ("call_seq", "limit_side", "failure_reason", "failure_origin",
+                                               "error_kind", "limit_evidence") if key in current} if current is not None else {}),
             **values, "event": kind,
             "phase": phase or (current["phase"] if current is not None else _scope.get()[0]),
         })
@@ -170,7 +171,8 @@ def validation_scope(*, phase: str | None = None, error_code: str = "invalid_sch
         yield
     except Exception as exc:
         code = "invalid_json" if isinstance(exc, json.JSONDecodeError) else getattr(exc, "diagnostic_code", error_code)
-        event("validation", phase=phase, link=True, validation_outcome="failed", validation_code=code)
+        event("validation", phase=phase, link=True, validation_outcome="failed", validation_code=code,
+              failure_origin="application_validation")
         raise
     else:
         event("validation", phase=phase, link=True, validation_outcome="passed", validation_code="none")
@@ -294,14 +296,8 @@ async def completion(client: Any, *, phase: str | None = None,
         elapsed = time.perf_counter() - started
         _attempts.reset(token)
         try:
-            finish = "unknown"
+            finish = llm_failure.finish_reason(reply)
             choices = _field(reply, "choices")
-            if isinstance(choices, (list, tuple)) and choices:
-                raw_finish = _field(choices[0], "finish_reason")
-                if raw_finish is not None:
-                    finish = raw_finish if isinstance(raw_finish, str) and raw_finish in {
-                        "stop", "length", "tool_calls", "content_filter", "function_call",
-                    } else "other"
             if outcome == "ok":
                 failure = llm_failure.classify_response(reply, finish)
                 if failure["error_kind"] != "none":
