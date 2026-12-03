@@ -658,14 +658,10 @@ async def analyze_long_transcript(
             # a provider context rejection, but both benefit from smaller input.
             # Never parse/publish a truncated completion, even if it is valid JSON.
             if depth >= MAX_PROTOCOL_SPLIT_DEPTH or count(chunk) <= 128 or recovery_splits >= MAX_PROTOCOL_RECOVERY_SPLITS:
-                if output_limited:
-                    raise
-                raise ValueError("Запрос не помещается в контекст модели. Проверьте лимит контекста и локальный токенизатор или сократите промпт.") from exc
+                raise
             smaller = _transcript_chunks(chunk, max(64, count(chunk) // 2), count)
             if len(smaller) < 2:
-                if output_limited:
-                    raise
-                raise ValueError("Модель отклонила контекст. Сократите промпт или уточните токенизатор модели.") from exc
+                raise
             total += len(smaller) - 1
             recovery_splits += 1
             reason = "output_split" if output_limited else "context_split"

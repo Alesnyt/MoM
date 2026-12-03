@@ -235,3 +235,31 @@ def test_output_recovery_is_bounded(monkeypatch):
     with pytest.raises(analyze.ProtocolOutputLimit):
         asyncio.run(analyze.analyze_long_transcript(client_for(create), 'Я' * 10000, None))
     assert len(calls) <= analyze.MAX_PROTOCOL_SPLIT_DEPTH + 1
+
+
+def test_incident_scale_long_transcript_recovers_at_part_and_merge(monkeypatch):
+    monkeypatch.setattr(config, 'PROTOCOL_CONTEXT_TOKENS', 98304)
+    monkeypatch.setattr(config, 'PROTOCOL_OUTPUT_TOKENS', 8192)
+    monkeypatch.setattr(prompts, 'snapshot', lambda: {'protocol_prompt': 'Return JSON'})
+    # Roughly the input character volume from the incident, no meeting data.
+    turns = [f'[реплика {n}] ' + 'Я' * 300 + '\n' for n in range(1, 401)]
+    calls = []
+
+    async def create(**kwargs):
+        import re
+        body = kwargs['messages'][1]['content']
+        calls.append(body)
+        assert kwargs['max_tokens'] == 8192
+        if analyze._MERGE_INSTRUCTIONS in body or len(body) > 50000:
+            return response({'summary': 'TRUNCATED'}, 'length')
+        ids = [int(n) for n in re.findall(r'\[реплика (\d+)\]', body)]
+        return response({'action_items': [
+            {'task': f'Task {n}', 'assignee': 'Owner', 'due': 'tomorrow', 'source_turns': [n]}
+            for n in ids
+        ]})
+
+    result = asyncio.run(analyze.analyze_long_transcript(client_for(create), ''.join(turns), None))
+    assert len(calls) > 3
+    assert {n for a in result['action_items'] for n in a['source_turns']} == set(range(1, 401))
+    assert len(result['action_items']) == 400
+    assert 'TRUNCATED' not in json.dumps(result)
