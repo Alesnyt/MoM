@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import pytest
 from openai import BadRequestError
 
-from backend import analyze, config, context_budget, control, name_review, pipeline, prompts, store
+from backend import analyze, config, context_budget, control, name_review, pipeline, prompts, store, protocol_quality
+from tests.protocol_quality_fixtures import is_review, quality_response
 
 
 @pytest.fixture
@@ -41,7 +42,7 @@ def client_for(create):
 
 
 def response(data):
-    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(data)))])
+    return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=json.dumps({"revision_events": [], **data})))])
 
 
 def test_only_target_occurrence_changes_and_original_survives():
@@ -179,11 +180,13 @@ def test_saved_prompt_used_for_every_summary_part_and_fallback(db):
         if "response_format" in kwargs:
             raise BadRequestError("response_format json_object not supported",
                 response=SimpleNamespace(request=SimpleNamespace(), status_code=400, headers={}), body=None)
-        return response({"summary": "Test"})
+        body = kwargs["messages"][1]["content"]
+        return response(quality_response(body) if is_review(body) else {"summary": "Test"})
 
     asyncio.run(analyze.analyze_long_transcript(client_for(create), "x" * 100_000, None))
     assert len(calls) == 6
-    assert all(call["messages"][0]["content"] == "Custom JSON prompt\nSecond line" for call in calls)
+    assert all(call["messages"][0]["content"].startswith("Custom JSON prompt\nSecond line") for call in calls)
+    assert any(is_review(call["messages"][1]["content"]) for call in calls)
 
 
 def test_long_protocol_groups_replies_and_retains_grounded_commitments(db, monkeypatch):
@@ -198,6 +201,8 @@ def test_long_protocol_groups_replies_and_retains_grounded_commitments(db, monke
         body = messages[1]["content"]
         calls.append(body)
         assert sum(context_budget.estimate_tokens(message["content"]) for message in messages) + kwargs["max_tokens"] + 64 < 8192
+        if is_review(body):
+            return response(quality_response(body))
         if first in body:
             assert second not in body
             return response({"decisions": ["Одобрили пилот"],
@@ -214,7 +219,7 @@ def test_long_protocol_groups_replies_and_retains_grounded_commitments(db, monke
     assert result["action_items"][0]["due"] == "к пятнице"
 
 
-def test_oversized_intermediate_protocols_stay_inside_model_context(db, monkeypatch):
+def test_oversized_intermediate_protocols_fail_closed_without_unverified_merge(db, monkeypatch):
     monkeypatch.setattr(config, "PROTOCOL_CONTEXT_TOKENS", 8192)
     store.save_llm_settings({**prompts.snapshot(), "protocol_prompt": "Return JSON"}, "admin")
     calls = []
@@ -226,9 +231,12 @@ def test_oversized_intermediate_protocols_stay_inside_model_context(db, monkeypa
         return response({"summary": str(len(calls)) + "Я" * 4000, "decisions": [f"Решение {len(calls)}"]})
 
     text = "\n".join(f"[реплика {index}] Анна: " + "А" * 3200 for index in range(1, 5))
-    result = asyncio.run(analyze.analyze_long_transcript(client_for(create), text, "Встреча"))
+    # The old local concatenation bypassed chronological verification. If
+    # even the compact evidence ledger cannot fit, do not publish it.
+    with pytest.raises(protocol_quality.ProtocolQualityError):
+        asyncio.run(analyze.analyze_long_transcript(client_for(create), text, "Встреча"))
     assert len(calls) == 4
-    assert result["decisions"] == [f"Решение {index}" for index in range(1, 5)]
+    assert all(not is_review(body) for body in calls)
 
 
 def test_corporate_glossary_and_roles_share_a_bounded_prompt(db, monkeypatch):

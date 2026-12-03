@@ -431,9 +431,16 @@ async def analyze_transcript(
             ],
             **_chat_kwargs(),
         )
-    if getattr(response.choices[0], "finish_reason", None) == "length":
+    if not response.choices:
+        raise protocol_quality.ProtocolQualityError()
+    finish = getattr(response.choices[0], "finish_reason", None)
+    if finish == "length":
         raise ProtocolOutputLimit()
-    content = response.choices[0].message.content or "{}"
+    if finish not in (None, "stop"):
+        raise protocol_quality.ProtocolQualityError()
+    content = response.choices[0].message.content or ""
+    if not content.strip():
+        raise protocol_quality.ProtocolQualityError()
     return _parse_result(content, partial=partial)
 
 
@@ -473,10 +480,13 @@ def _neighbour_context(previous: str, following: str, core: str, budget: int, co
         allowance = remaining // (2 if previous and following else 1)
         for line in lines:
             match = _TURN_ID.match(line)
-            if not match or match.group(1) in core_ids:
+            if core_ids:
+                if not match or match.group(1) in core_ids:
+                    break
+            elif match or not line.endswith(("\n", "\r")):
                 break
             ordered = [line, *found] if reverse else [*found, line]
-            if count(name + ":\\n" + "".join(ordered)) > allowance:
+            if count(name + ":\n" + "".join(ordered)) > allowance:
                 break
             found = ordered
         if found:
@@ -715,7 +725,8 @@ async def analyze_long_transcript(
         neighbours = _neighbour_context(previous, pending[0][0] if pending else "", chunk, part_budget, count) if partial else ""
         visible_sources = sources | {int(value) for value in _TURN_ID.findall(neighbours)}
         prompt = (roster + intro + _CHRONOLOGY_INSTRUCTIONS + (_PART_INSTRUCTIONS if partial else "")
-                  + (_SOURCE_INSTRUCTIONS if visible_sources else "") + neighbours + chunk)
+                  + (_SOURCE_INSTRUCTIONS if visible_sources else "")
+                  + (neighbours or ("ОСНОВНОЙ текст:\n" if partial else "")) + chunk)
         phase = "protocol_part" if partial else "protocol"
         try:
             summary = await ask(phase, prompt, retry_reason, core=chunk)
