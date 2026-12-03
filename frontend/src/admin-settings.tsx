@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { deleteApiKey, saveApiKey, listChatModels, saveModels, saveQueue, saveSmtp, saveTheme, testSmtp, verifyApiKey } from "./api";
+import { deleteApiKey, saveApiKey, listChatModels, saveModels, saveProtocolLimits, saveQueue, saveSmtp, saveTheme, testSmtp, verifyApiKey } from "./api";
 import { AsrSettings } from "./admin-asr";
 import { connectionClass, connectionLabel, formatDate } from "./format";
 import type { AdminTab, Health } from "./types";
@@ -59,6 +59,10 @@ export function SettingsPanel({
   const [apiKey, setApiKey] = useState("");
   const [chatModel, setChatModel] = useState(health?.openai.chat_model || "");
   const [chatCatalog, setChatCatalog] = useState<string[] | null>(null);
+  const limits = health?.protocol_limits;
+  const [contextTokens, setContextTokens] = useState(limits?.context_override?.toString() ?? "");
+  const [outputTokens, setOutputTokens] = useState(limits?.output_override?.toString() ?? "");
+  const [limitsNote, setLimitsNote] = useState("");
   const [smtpHost, setSmtpHost] = useState(health?.smtp?.host || "");
   const [smtpPort, setSmtpPort] = useState(String(health?.smtp?.port || 587));
   const [smtpUser, setSmtpUser] = useState(health?.smtp?.user || "");
@@ -68,13 +72,21 @@ export function SettingsPanel({
   const [maxJobs, setMaxJobs] = useState(String(health?.queue?.limit || 1));
   const [publicUrl, setPublicUrl] = useState(health?.smtp?.public_url || "");
   const [smtpNote, setSmtpNote] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"save" | "verify" | "verify-key" | "delete" | "models" | "theme" | "smtp" | "smtp-test" | "queue" | null>(null);
+  const [busy, setBusy] = useState<"save" | "verify" | "verify-key" | "delete" | "models" | "theme" | "smtp" | "smtp-test" | "queue" | "protocol-limits" | null>(null);
   const verification = useRef<AbortController | null>(null);
   const [verificationNote, setVerificationNote] = useState("");
   const [error, setError] = useState<string | null>(null);
   const openai = health?.openai;
 
   useEffect(() => () => verification.current?.abort(), []);
+
+  // Health refreshes must not overwrite an unsaved draft. Reload only when
+  // the saved model/profile or its persisted values actually change.
+  useEffect(() => {
+    setContextTokens(limits?.context_override?.toString() ?? "");
+    setOutputTokens(limits?.output_override?.toString() ?? "");
+    setLimitsNote("");
+  }, [limits?.profile_id, limits?.context_override, limits?.output_override]);
 
   useEffect(() => {
     if (health?.openai.chat_model) setChatModel(health.openai.chat_model);
@@ -108,7 +120,7 @@ export function SettingsPanel({
   }, [topic, openai?.configured, openai?.hint, openai?.checked_at]);
 
   async function run(
-    kind: "delete" | "models" | "theme" | "smtp" | "queue",
+    kind: "delete" | "models" | "theme" | "smtp" | "queue" | "protocol-limits",
     action: () => Promise<Health>,
   ) {
     if (busy !== null) return;
@@ -153,6 +165,30 @@ export function SettingsPanel({
         verification.current = null;
         setBusy(null);
       }
+    }
+  }
+
+  async function persistLimits() {
+    if (!limits || busy !== null) return;
+    setLimitsNote("");
+    setError(null);
+    const context = contextTokens.trim() ? Number(contextTokens) : null;
+    const output = outputTokens.trim() ? Number(outputTokens) : null;
+    const window = context ?? limits.default_context_tokens;
+    if ((context !== null && (!Number.isInteger(context) || context < 4096 || context > 4194304))
+      || (output !== null && (!Number.isInteger(output) || output < 256 || output > 262144 || output > window - 1024))) {
+      setError("Проверьте лимиты: контекст 4096–4194304, ответ 256–262144; оставьте минимум 1024 токена для входа.");
+      return;
+    }
+    setBusy("protocol-limits");
+    try {
+      const saved = await saveProtocolLimits(limits.profile_id, context, output);
+      onChange(saved);
+      setLimitsNote("Настройки сохранены для новых обработок.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Не удалось сохранить лимиты");
+    } finally {
+      setBusy(null);
     }
   }
 
@@ -247,6 +283,37 @@ export function SettingsPanel({
               </button>
             </div>
           </form>
+
+          {limits && (
+            <form className="key-box" onSubmit={(event) => { event.preventDefault(); void persistLimits(); }}>
+              <h3>Контекст и качество протокола</h3>
+              <p>Для сохранённой модели: <strong>{limits.model}</strong>. При смене модели её настройки загружаются отдельно.</p>
+              <div className="field-stack">
+                <label className="field-label">
+                  Контекстное окно, токенов
+                  <input className="title-input" type="number" min={4096} max={4194304} step={1}
+                    value={contextTokens} placeholder={String(limits.default_context_tokens)}
+                    onChange={(event) => { setContextTokens(event.target.value); setLimitsNote(""); }} />
+                </label>
+                <label className="field-label">
+                  Максимум выходных токенов
+                  <input className="title-input" type="number" min={256} max={262144} step={1}
+                    value={outputTokens} placeholder={String(limits.default_output_tokens)}
+                    onChange={(event) => { setOutputTokens(event.target.value); setLimitsNote(""); }} />
+                </label>
+              </div>
+              <p className="progress-hint">Оба поля необязательны. Пустое поле использует серверное значение по умолчанию. Указывайте реальные ограничения API модели: размер окна и длина ответа — разные параметры.</p>
+              <p>Действующие лимиты: {limits.context_tokens.toLocaleString("ru-RU")} контекст / {limits.output_tokens.toLocaleString("ru-RU")} ответ.</p>
+              <p className="progress-hint">{limits.tokenizer_configured ? "Настроен локальный токенизатор; он должен соответствовать модели." : "Токенизатор не задан — используется консервативная оценка."} Изменение действует со следующей обработки, без перезапуска.</p>
+              <div className="composer-row">
+                <button type="submit" className="primary" disabled={busy !== null}>
+                  {busy === "protocol-limits" ? "Сохраняю…" : "Сохранить лимиты"}
+                </button>
+                <button type="button" className="ghost" disabled={busy !== null} onClick={() => { setContextTokens(""); setOutputTokens(""); setLimitsNote(""); }}>Сбросить поля</button>
+              </div>
+              {limitsNote && <p role="status" className="progress-hint">{limitsNote}</p>}
+            </form>
+          )}
 
           <div className="pane-actions settings-actions">
             <button

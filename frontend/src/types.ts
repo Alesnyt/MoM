@@ -201,6 +201,18 @@ export type DiskStatus = {
   min_free_bytes?: number;
 };
 
+export type ProtocolLimits = {
+  profile_id: string;
+  model: string;
+  context_override: number | null;
+  output_override: number | null;
+  context_tokens: number;
+  output_tokens: number;
+  default_context_tokens: number;
+  default_output_tokens: number;
+  tokenizer_configured: boolean;
+};
+
 export type Health = {
   ok: boolean;
   max_upload_bytes?: number;
@@ -208,6 +220,7 @@ export type Health = {
   ui?: boolean;
   theme?: "classic" | "t2";
   openai: OpenAIStatus;
+  protocol_limits?: ProtocolLimits;
   asr?: { engine: string; base_url: string; model: string; key_set: boolean };
   queue?: QueueStatus;
   smtp?: SmtpStatus;
