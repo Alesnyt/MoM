@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import diagnostics, disk, store
+from . import diagnostics, disk, store, protocol_checkpoint
 from .background import run_sync
 from .name_review import review_names
 from .analyze import (
@@ -419,7 +419,7 @@ async def _process_meeting(meeting_id: str) -> None:
         terms = await run_sync(context.select, protocol_input + "\n" + calendar_hint)
         document["corporate_context"] = {"revision": context.revision, "entries": terms}
         await run_sync(store.update_meeting, meeting_id, transcript_segments=document)
-        with stage_timer("protocol"):
+        with protocol_checkpoint.meeting_scope(meeting_id), stage_timer("protocol"):
             result = await _analyze_with_heartbeat(client, protocol_input, meeting["title"], progress, prefix, roles,
                                                    **({"corporate_terms": terms} if terms else {}),
                                                    **({"meeting_context": calendar_context} if calendar_context else {}))

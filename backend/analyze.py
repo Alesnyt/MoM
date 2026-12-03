@@ -13,7 +13,7 @@ from typing import Any, Literal
 from openai import APIStatusError, AsyncOpenAI, BadRequestError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from . import config, prompts, calendar_service, context_budget, llm_metrics
+from . import config, prompts, calendar_service, context_budget, llm_metrics, protocol_checkpoint
 from .performance import stage_timer
 from .background import run_sync
 from .speakers import has_timestamps
@@ -375,6 +375,13 @@ class ProtocolOutputLimit(ValueError):
         super().__init__("Модель исчерпала лимит ответа. Протокол не сохранён: проверьте PROTOCOL_OUTPUT_TOKENS или сократите запись.")
 
 
+class ProtocolContextLimit(ValueError):
+    """The provider rejected the input context."""
+
+    def __init__(self):
+        super().__init__("Запрос не помещается в контекст модели. Проверьте лимит контекста и локальный токенизатор или сократите промпт.")
+
+
 MAX_PROTOCOL_SPLIT_DEPTH = 6
 MAX_PROTOCOL_RECOVERY_SPLITS = 128
 
@@ -595,6 +602,36 @@ async def analyze_long_transcript(
             budget -= count(roles_context)
     if budget < 256:
         raise ValueError("Промпт не помещается в окно контекста. Проверьте PROTOCOL_CONTEXT_TOKENS, настройте локальный токенизатор или сократите промпт.")
+    cache = await protocol_checkpoint.open_checkpoint(
+        transcript, title_hint, system_prompt, roster, budget, context_budget.output_tokens(),
+    )
+
+    async def ask(phase: str, prompt: str, retry_reason: str = "none") -> dict:
+        saved = await cache.get(phase, prompt)
+        if saved:
+            state = saved.get("state")
+            if state == "output_split":
+                with stage_timer("protocol_checkpoint_hit"):
+                    raise ProtocolOutputLimit()
+            if state == "context_split":
+                with stage_timer("protocol_checkpoint_hit"):
+                    raise ProtocolContextLimit()
+            if state == "result":
+                try:
+                    with stage_timer("protocol_checkpoint_hit"):
+                        return ProtocolResult.model_validate(saved.get("result")).model_dump()
+                except ValidationError:
+                    log.warning("Промежуточный протокол не прошёл проверку структуры")
+        try:
+            with llm_metrics.request_scope(phase, retry_reason):
+                result = await analyze_transcript(client, prompt, title_hint, system_prompt=system_prompt)
+        except BadRequestError as exc:
+            if context_budget.context_rejected(exc):
+                raise ProtocolContextLimit() from exc
+            raise
+        await cache.put(phase, prompt, {"state": "result", "result": result})
+        return result
+
     chunks = _transcript_chunks(transcript, budget, count)
     pending = deque((chunk, 0, "none") for chunk in chunks)
     total = len(chunks)
@@ -610,14 +647,11 @@ async def analyze_long_transcript(
         allowed.update(sources)
         intro = f"Это часть {index} из {total}. Составь промежуточный протокол.\n\n" if total > 1 else ""
         prompt = roster + intro + (_SOURCE_INSTRUCTIONS if sources else "") + chunk
+        phase = "protocol_part" if total > 1 else "protocol"
         try:
-            with llm_metrics.request_scope("protocol_part" if total > 1 else "protocol",
-                                           retry_reason):
-                summary = await analyze_transcript(client, prompt, title_hint, system_prompt=system_prompt)
-        except (BadRequestError, ProtocolOutputLimit) as exc:
+            summary = await ask(phase, prompt, retry_reason)
+        except (ProtocolContextLimit, ProtocolOutputLimit) as exc:
             output_limited = isinstance(exc, ProtocolOutputLimit)
-            if not output_limited and not context_budget.context_rejected(exc):
-                raise
             # Retry only the failed fragment. An output limit is different from
             # a provider context rejection, but both benefit from smaller input.
             # Never parse/publish a truncated completion, even if it is valid JSON.
@@ -634,6 +668,7 @@ async def analyze_long_transcript(
             recovery_splits += 1
             reason = "output_split" if output_limited else "context_split"
             pending.extendleft((part, depth + 1, reason) for part in reversed(smaller))
+            await cache.put(phase, prompt, {"state": reason})
             log.info("Лимит модели (%s): делю фрагмент на %s частей", reason, len(smaller))
             continue
         parts.append(_with_sources(summary, sources))
@@ -656,18 +691,21 @@ async def analyze_long_transcript(
             if on_part:
                 await run_sync(on_part, total, total)
             payload = json.dumps(group, ensure_ascii=False, separators=(",", ":"))
+            merge_prompt = roster + _MERGE_INSTRUCTIONS + payload
             try:
-                with llm_metrics.request_scope("protocol_merge"):
-                    result = await analyze_transcript(client, roster + _MERGE_INSTRUCTIONS + payload, title_hint, system_prompt=system_prompt)
-            except (BadRequestError, ProtocolOutputLimit) as exc:
-                if not isinstance(exc, ProtocolOutputLimit) and not context_budget.context_rejected(exc):
-                    raise
+                result = await ask("protocol_merge", merge_prompt)
+            except (ProtocolContextLimit, ProtocolOutputLimit) as exc:
                 # All intermediate results are complete. A local merge avoids
                 # losing decisions/tasks or retrying the same oversized JSON.
+                await cache.put("protocol_merge", merge_prompt, {
+                    "state": "output_split" if isinstance(exc, ProtocolOutputLimit) else "context_split",
+                })
                 log.info("Лимит модели при объединении: использую локальное объединение")
-                return _with_sources(_merge_locally(parts), allowed)
+                with stage_timer("protocol_merge_local"):
+                    return _with_sources(_merge_locally(parts), allowed)
             merged.append(_with_sources(_retain_grounded_items(_with_sources(result, allowed), group), allowed))
         if len(merged) == len(parts):
-            return _with_sources(_merge_locally(merged), allowed)
+            with stage_timer("protocol_merge_local"):
+                return _with_sources(_merge_locally(merged), allowed)
         parts = merged
     return parts[0]

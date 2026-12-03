@@ -229,6 +229,8 @@ def complete_protocol(meeting: dict, **fields) -> None:
             meeting_id, connection=conn, **fields, status="done", error=None, progress=100,
             status_message="Готово",
         )
+        # Publish and discard recovery state in the same transaction.
+        conn.execute("DELETE FROM protocol_checkpoints WHERE meeting_id=?", (meeting_id,))
         removed = store.prune_user_meetings(user_id, connection=conn) if user_id else []
     retention.remove_pruned(removed)
 
