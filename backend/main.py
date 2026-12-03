@@ -39,6 +39,7 @@ from .api_schemas import (
     SpeakerSearchIn,
     PromptsIn,
     ModelsIn,
+    ProtocolLimitsIn,
     ThemeIn,
     SmtpIn,
     QueueIn,
@@ -241,7 +242,7 @@ def _health(*, full: bool = False) -> dict:
         "theme": config.get_ui_theme(),
         "max_upload_bytes": config.MAX_UPLOAD_BYTES,
         "openai": keys.snapshot() if full else keys.public_snapshot(),
-        **({"asr": config.asr_admin_settings()} if full else {}),
+        **({"asr": config.asr_admin_settings(), "protocol_limits": config.protocol_limits_snapshot()} if full else {}),
         "queue": store.queue_stats(),
         "smtp": smtp_snapshot(full=full),
         "ldap": ldap_snapshot(full=full),
@@ -695,6 +696,16 @@ def save_models(payload: ModelsIn, _admin: dict = Depends(require_admin)) -> dic
     if chat != previous:
         keys.reset_status("Подключение ещё не проверено")
     store.record_audit(_actor_name(_admin), "models.save", "llm", f"чат {chat}, расшифровка {asr}")
+    return _health(full=True)
+
+
+@app.post("/api/settings/protocol-limits")
+def save_protocol_limits(payload: ProtocolLimitsIn, _admin: dict = Depends(require_admin)) -> dict:
+    try:
+        config.save_protocol_limits(payload.profile_id, payload.context_tokens, payload.output_tokens)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    store.record_audit(_actor_name(_admin), "protocol.limits.save", "llm", "Лимиты модели сохранены")
     return _health(full=True)
 
 

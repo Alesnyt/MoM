@@ -9,7 +9,7 @@ from typing import Any
 
 from openai import BadRequestError
 
-from . import control, prompts, store, llm_metrics
+from . import control, prompts, store, llm_metrics, llm_failure
 from .background import run_sync
 from .analyze import _chat_kwargs, json_format_unsupported
 from .config import get_chat_model
@@ -95,15 +95,17 @@ async def _request(client, settings: dict, participants: list[dict], segments: l
         if not json_format_unsupported(exc):
             raise
         response = await llm_metrics.completion(client, phase="name_review", retry_reason="json_fallback", **kwargs)
-    if getattr(response.choices[0], "finish_reason", None) == "length":
-        raise ValueError("Модель исчерпала лимит ответа при проверке имён")
-    raw = (response.choices[0].message.content or "").strip()
-    if raw.startswith("```"):
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
-    data = json.loads(raw)
-    if not isinstance(data, dict) or not isinstance(data.get("mentions"), list):
-        raise ValueError("Неверный формат проверки имён")
-    return data["mentions"]
+    failure = llm_failure.classify_response(response, llm_failure.finish_reason(response))
+    if failure["error_kind"] != "none":
+        raise llm_failure.ModelResponseError(failure)
+    with llm_metrics.validation_scope(phase="name_review"):
+        raw = (response.choices[0].message.content or "").strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get("mentions"), list):
+            raise ValueError("Неверный формат проверки имён")
+        return data["mentions"]
 
 
 def apply_mentions(document: dict, mentions: list, participants: list[dict]) -> list[dict]:
@@ -207,6 +209,6 @@ async def review_names(client, document: dict, *, on_progress=None) -> dict:
     except control.ProcessingStopped:
         raise
     except Exception:
-        log.exception("Проверка имён не удалась; протокол будет построен по исходному тексту")
+        log.warning("Проверка имён не удалась; протокол будет построен по исходному тексту. Подробности в диагностике LLM.")
         report.update(status="error", message="Не удалось проверить имена. Протокол составлен по исходному тексту.")
     return result

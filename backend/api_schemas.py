@@ -71,6 +71,12 @@ class ModelsIn(BaseModel):
     asr_model: str | None = None
 
 
+class ProtocolLimitsIn(BaseModel):
+    profile_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    context_tokens: int | None = Field(default=None, ge=4096, le=4194304, strict=True)
+    output_tokens: int | None = Field(default=None, ge=256, le=262144, strict=True)
+
+
 class AsrApiIn(BaseModel):
     base_url: str = Field(default="", max_length=2048)
     api_key: SecretStr = SecretStr("")

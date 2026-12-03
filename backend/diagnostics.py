@@ -28,7 +28,7 @@ from typing import Any, Iterator
 
 import psutil
 
-from . import config, monitoring
+from . import config, monitoring, llm_schema
 
 log = logging.getLogger("mom.diagnostics")
 RETENTION_DAYS = 14
@@ -36,6 +36,7 @@ MAX_RUNS = 1000
 MAX_EXPORT_RUNS = 200
 MAX_EVENTS = 128
 MAX_LLM_CALLS = 256
+MAX_LLM_EVENTS = 512
 MAX_SAMPLES = 360
 MAX_STORAGE_BYTES = 64 * 1024 * 1024
 MAX_REPORT_BYTES = 16 * 1024 * 1024
@@ -51,29 +52,24 @@ STAGES = frozenset({
     "name_review", "protocol", "result_save", "whisper_model_load", "gigaam_model_load",
     "diarization_model_load", "diarization_audio_load", "diarization_inference",
     "transcript_validate", "transcript_save", "protocol_checkpoint_hit",
-    "protocol_output_split", "protocol_merge_local",
+    "protocol_output_split", "protocol_merge_local", "protocol_full", "protocol_split",
+    "protocol_review", "protocol_review_output_split",
 })
 ERROR_STAGES = STAGES | {"setup", "worker", "unknown"}
 ERROR_CODES = frozenset({
     "unknown", "missing_key", "missing_recording", "disk_space", "empty_transcript",
-    "output_limit", "context_limit", "invalid_json", "invalid_result", "invalid_data",
+    "output_limit", "context_limit", "quality_review", "invalid_json", "invalid_result", "invalid_data",
     "storage_error", "audio_error", "io_error", "memory_error", "timeout",
     "connection", "rate_limit", "auth", "server", "request", "other",
+    "payload_limit", "model_unavailable", "model_refusal", "unsupported_parameter",
+    "empty_response", "unexpected_finish",
 })
 PHASES = frozenset({"audio", "protocol", "upload"})
 STATUSES = frozenset({"running", "review", "done", "error", "cancelled", "interrupted", "uploaded", "unknown"})
-LLM_PHASES = frozenset({"protocol", "protocol_part", "protocol_merge", "name_review"})
-LLM_NUMBERS = frozenset({
-    "seconds", "input_chars", "input_messages", "prompt_tokens", "completion_tokens", "total_tokens",
-    "reasoning_tokens", "cached_tokens", "http_status", "sdk_attempts", "http_attempts", "ttft_seconds", "max_tokens",
-})
-LLM_ENUMS = {
-    "finish_reason": frozenset({"stop", "length", "tool_calls", "content_filter", "function_call", "other", "unknown"}),
-    "outcome": frozenset({"ok", "error", "cancelled"}),
-    "retry_reason": frozenset({"none", "json_fallback", "context_split", "output_split", "error_retry"}),
-    "error_kind": frozenset({"none", "timeout", "connection", "rate_limit", "auth", "server", "request", "cancelled", "output_limit", "other"}),
-}
-LLM_ENUM_DEFAULTS = {"finish_reason": "unknown", "outcome": "error", "retry_reason": "none", "error_kind": "other"}
+LLM_PHASES = llm_schema.PHASES
+LLM_NUMBERS = llm_schema.NUMBERS
+LLM_ENUMS = llm_schema.ENUMS
+LLM_ENUM_DEFAULTS = llm_schema.DEFAULTS
 RESOURCE_NUMBERS = frozenset({
     "offset_seconds", "process_cpu_percent", "process_rss_bytes", "process_count",
     "host_available_memory_bytes", "host_swap_used_bytes", "host_swap_in_bytes", "host_swap_out_bytes",
@@ -330,8 +326,8 @@ def _settings() -> dict:
         "diarize_preload_max_bytes": config.DIARIZE_PRELOAD_MAX_BYTES,
         "diarize_max_speakers": config.DIARIZE_MAX_SPEAKERS,
         "diarize_cache_model": bool(config.DIARIZE_CACHE_MODEL),
-        "protocol_context_tokens": config.PROTOCOL_CONTEXT_TOKENS,
-        "protocol_output_tokens": min(config.PROTOCOL_OUTPUT_TOKENS, config.PROTOCOL_CONTEXT_TOKENS // 4),
+        "protocol_context_tokens": config.get_protocol_limits().context_tokens,
+        "protocol_output_tokens": config.get_protocol_limits().output_tokens,
         "exact_tokenizer": bool(config.PROTOCOL_TOKENIZER_PATH),
     }
     return result
@@ -374,11 +370,19 @@ def _bounded_payload(data: dict) -> str:
     copied arrays and counters are modified. Active exports use this same bound.
     """
     snapshot = {**data, "dropped": dict(data["dropped"])}
-    for key in ("resources", "events", "llm"):
-        snapshot[key] = list(data[key])
+    arrays = ("resources", "events", "llm", "llm_events")
+    for key in arrays:
+        snapshot[key] = list(data.get(key, []))
+        snapshot["dropped"].setdefault(key, 0)
     payload = _json(snapshot)
     while len(payload) > MAX_PAYLOAD_BYTES:
-        key = max(("resources", "events", "llm"), key=lambda name: len(snapshot[name]))
+        # Prefer to shed timeline/validation detail before losing request
+        # records. The most recent provider/local failure and counts are
+        # separately retained regardless of decimation.
+        non_calls = ("resources", "events", "llm_events")
+        key = max(non_calls, key=lambda name: len(snapshot[name]))
+        if not snapshot[key]:
+            key = "llm"
         values = snapshot[key]
         if not values:
             break
@@ -414,11 +418,12 @@ def begin_run(meeting_id: str, phase: str, *, queue_wait_seconds: float | None =
             "app_version": _app_version(), "elapsed_seconds": 0, "elapsed_is_partial": True,
             "audio_seconds": _number(audio_seconds), "queue_wait_seconds": _number(queue_wait_seconds),
             "size_bytes": None, "settings": {}, "environment": {}, "stages": {},
-            "events": [], "llm": [], "resources": [], "resource_sample_count": 0,
+            "events": [], "llm": [], "llm_events": [], "resources": [], "resource_sample_count": 0,
+            "llm_failure_counts": {}, "llm_limit_counts": {},
             "peak_process_rss_bytes": None, "peak_process_cpu_percent": None,
             "first_process_rss_bytes": None, "last_process_rss_bytes": None,
             "min_host_available_memory_bytes": None,
-            "dropped": {"events": 0, "llm": 0, "resources": 0}}
+            "dropped": {"events": 0, "llm": 0, "llm_events": 0, "resources": 0}}
     try:
         data["settings"] = _settings()
         data["environment"] = _environment()
@@ -426,6 +431,8 @@ def begin_run(meeting_id: str, phase: str, *, queue_wait_seconds: float | None =
         pass
     run = Run(uuid.uuid4().hex, hashlib.sha256(str(meeting_id).encode()).hexdigest(),
               data["phase"], now, clock, _path(), data, last_flush=clock)
+    # Random per-run correlation token, not derived from a meeting or a user.
+    data["trace_ref"] = run.id[:16]
     if data["queue_wait_seconds"] is not None:
         data["stages"]["queue_wait"] = {"count": 1, "seconds": data["queue_wait_seconds"], "interrupted": 0}
     with _active_lock:
@@ -485,24 +492,60 @@ def record_failure(stage: str, code: str) -> None:
         pass
 
 
+def current_trace_ref() -> str | None:
+    run = _current.get()
+    return run.id[:16] if run is not None else None
+
+
+def _llm_record(run: Run, phase: str, metrics: dict) -> dict:
+    return llm_schema.clean({**metrics, "phase": phase, "trace_ref": run.id[:16],
+                             "offset_seconds": round(max(0, time.monotonic() - run.clock), 6)})
+
+
 def record_llm(phase: str, metrics: dict) -> None:
     run = _current.get()
     if run is None or phase not in LLM_PHASES:
         return
     try:
-        record = _numbers(metrics, LLM_NUMBERS)
-        for key, choices in LLM_ENUMS.items():
-            if key in metrics:
-                record[key] = _enum(metrics[key], choices, LLM_ENUM_DEFAULTS[key])
-        record["phase"] = phase
-        record["offset_seconds"] = round(max(0, time.monotonic() - run.clock), 6)
+        record = _llm_record(run, phase, metrics)
         with run.lock:
             if run.finished:
                 return
+            if record.get("outcome") == "error":
+                kind = record.get("error_kind", "other")
+                side = record.get("limit_side", "unknown")
+                failures = run.data.setdefault("llm_failure_counts", {})
+                failures[kind] = failures.get(kind, 0) + 1
+                if side != "none":
+                    limits = run.data.setdefault("llm_limit_counts", {})
+                    limits[side] = limits.get(side, 0) + 1
+                run.data["last_llm_failure"] = record.copy()
             if len(run.data["llm"]) < MAX_LLM_CALLS:
                 run.data["llm"].append(record)
             else:
                 run.data["dropped"]["llm"] += 1
+    except Exception:
+        pass
+
+
+def record_llm_event(metrics: dict) -> None:
+    run = _current.get()
+    if run is None or not isinstance(metrics, dict):
+        return
+    try:
+        if (not isinstance(metrics.get("phase"), str) or metrics["phase"] not in LLM_PHASES
+                or not isinstance(metrics.get("event"), str) or metrics["event"] not in llm_schema.ENUMS["event"]):
+            return
+        record = _llm_record(run, metrics["phase"], metrics)
+        with run.lock:
+            if run.finished:
+                return
+            if record["event"] == "local_limit" or record.get("validation_outcome") == "failed":
+                run.data["last_llm_event_failure"] = record.copy()
+            if len(run.data["llm_events"]) < MAX_LLM_EVENTS:
+                run.data["llm_events"].append(record)
+            else:
+                run.data["dropped"]["llm_events"] += 1
     except Exception:
         pass
 
@@ -679,13 +722,24 @@ def _safe_data(raw: dict) -> dict:
     result["llm"] = []
     for event in (raw.get("llm") or [])[:MAX_LLM_CALLS] if isinstance(raw.get("llm"), list) else []:
         if isinstance(event, dict) and isinstance(event.get("phase"), str) and event["phase"] in LLM_PHASES:
-            record = {**_numbers(event, LLM_NUMBERS | {"offset_seconds"}), "phase": event["phase"]}
-            for key, choices in LLM_ENUMS.items():
-                if key in event:
-                    record[key] = _enum(event[key], choices, LLM_ENUM_DEFAULTS[key])
-            result["llm"].append(record)
+            result["llm"].append(llm_schema.clean(event))
+    result["llm_events"] = []
+    for event in (raw.get("llm_events") or [])[:MAX_LLM_EVENTS] if isinstance(raw.get("llm_events"), list) else []:
+        if (isinstance(event, dict) and isinstance(event.get("phase"), str) and event["phase"] in LLM_PHASES
+                and isinstance(event.get("event"), str) and event["event"] in llm_schema.ENUMS["event"]):
+            result["llm_events"].append(llm_schema.clean(event))
+    for key in ("last_llm_failure", "last_llm_event_failure"):
+        value = raw.get(key)
+        if isinstance(value, dict) and isinstance(value.get("phase"), str) and value["phase"] in LLM_PHASES:
+            result[key] = llm_schema.clean(value)
+    for key, allowed in (("llm_failure_counts", llm_schema.ENUMS["error_kind"]),
+                         ("llm_limit_counts", llm_schema.ENUMS["limit_side"])):
+        if isinstance(raw.get(key), dict):
+            result[key] = _numbers(raw[key], allowed)
+    trace = llm_schema.clean({"trace_ref": raw.get("trace_ref")})
+    result.update(trace)
     result["resources"] = [_numbers(item, RESOURCE_NUMBERS) for item in raw.get("resources", [])[:MAX_SAMPLES]] if isinstance(raw.get("resources"), list) else []
-    result["dropped"] = _numbers(raw.get("dropped"), frozenset({"events", "llm", "resources"}))
+    result["dropped"] = _numbers(raw.get("dropped"), frozenset({"events", "llm", "llm_events", "resources"}))
     audio = result.get("audio_seconds")
     asr = result["stages"].get("asr", {}).get("seconds")
     if asr is None:
@@ -756,7 +810,9 @@ def summary(days: int = 7) -> dict:
                 "elapsed_seconds": run.get("elapsed_seconds"), "audio_seconds": run.get("audio_seconds"),
                 "asr_rtf": run.get("asr_rtf"), "llm_calls": len(run["llm"]) + (run["dropped"].get("llm") or 0),
                 "peak_rss_bytes": run.get("peak_process_rss_bytes"),
-                "error_stage": run.get("error_stage"), "error_code": run.get("error_code")})
+                "error_stage": run.get("error_stage"), "error_code": run.get("error_code"),
+                "last_llm_failure": run.get("last_llm_failure"),
+                "last_llm_event_failure": run.get("last_llm_event_failure")})
     for stage, samples in values.items():
         samples.sort()
         result["stages"][stage] = {"samples": len(samples), "median_seconds": round(median(samples), 3),
@@ -772,6 +828,7 @@ def export_report(days: int = 7) -> dict:
               "exported_runs": 0, "truncated": False, "skipped_invalid_runs": 0, "runs": [],
               "limits": {"stored_runs": MAX_RUNS, "exported_runs": MAX_EXPORT_RUNS,
                          "stage_events_per_run": MAX_EVENTS, "llm_calls_per_run": MAX_LLM_CALLS,
+                         "llm_events_per_run": MAX_LLM_EVENTS,
                          "resource_samples_per_run": MAX_SAMPLES, "export_bytes": MAX_REPORT_BYTES},
               "semantics": {
                   "resources": "process_and_children_shared_by_concurrent_runs; peaks_are_sampled",
@@ -787,7 +844,11 @@ def export_report(days: int = 7) -> dict:
                   "model_refs": "opaque_hash_of_configured_model; no_paths_or_endpoint_addresses",
                   "asr_rtf": "ASR_seconds_including_model_load_divided_by_full_audio_seconds",
                   "resource_timeline": "decimated_when_bounded; peaks_include_all_samples; first_and_last_rss_are_sampled",
-                  "llm_outcome": "length_is_an_output_limit_error_even_with_http_200; run_may_recover",
+                  "llm_outcome": "transport_or_generation_result; validation_and_recovery_in_llm_events; run_may_recover",
+                  "llm_tokens": "prompt_completion_total_are_provider_usage; estimated_fields_are_local_text_only; provider_fields_are_explicit_error_details",
+                  "llm_limit_side": "input_only_if_explicit_or_supported_by_provider_counts; context_total_is_combined_or_unspecified_window; length_is_output_termination_not_proof_of_requested_cap",
+                  "llm_correlation": "trace_ref_random_per_run_and_call_seq_process_local; no_meeting_or_user_identifiers",
+                  "llm_events": "local_planning_validation_and_recovery_not_counted_as_requests; last_failure_and_counts_survive_detail_limits",
                   "run_error": "allowlisted_stage_and_code_only; absent_on_legacy_runs",
               }}
     if not available:

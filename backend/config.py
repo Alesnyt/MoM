@@ -2,6 +2,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv, set_key
 import os
+import hashlib
+import json
 import stat
 import logging
 import ipaddress
@@ -74,6 +76,17 @@ class AsrConnection:
 
 
 @dataclass(frozen=True)
+class ProtocolLimits:
+    profile_id: str
+    context_override: int | None
+    output_override: int | None
+    context_tokens: int
+    output_tokens: int
+    default_context_tokens: int
+    default_output_tokens: int
+
+
+@dataclass(frozen=True)
 class ModelSettings:
     api_key: str = field(repr=False)
     base_url: str
@@ -83,6 +96,7 @@ class ModelSettings:
     token_plan: bool
     whisper_size: str
     asr_connection: AsrConnection
+    protocol_limits: ProtocolLimits
 
 
 _model_settings: ContextVar[ModelSettings | None] = ContextVar("model_settings", default=None)
@@ -95,7 +109,7 @@ def model_settings_scope():
     # change the model, provider options or endpoint halfway through a meeting.
     with _runtime_lock:
         snapshot = ModelSettings(get_api_key(), get_base_url(), get_chat_model(), get_asr_model(),
-                                 detect_provider(), is_token_plan(), local_whisper_size(), get_asr_connection())
+                                 detect_provider(), is_token_plan(), local_whisper_size(), get_asr_connection(), get_protocol_limits())
     token = _model_settings.set(snapshot)
     try:
         yield snapshot
@@ -129,6 +143,11 @@ PROTOCOL_CONTEXT_TOKENS = max(4096, _int_env("PROTOCOL_CONTEXT_TOKENS", 98_304))
 # Provider-specific maximum completion length; preserve the previous default.
 PROTOCOL_OUTPUT_TOKENS = max(256, _int_env("PROTOCOL_OUTPUT_TOKENS", 8192))
 PROTOCOL_TOKENIZER_PATH = os.getenv("PROTOCOL_TOKENIZER_PATH", "").strip()
+# Keys identify the resolved endpoint + model, not an API secret.
+PROTOCOL_MODEL_LIMITS = os.getenv("PROTOCOL_MODEL_LIMITS", "").strip()
+MAX_CONTEXT_TOKENS = 4_194_304
+MAX_OUTPUT_TOKENS = 262_144
+MAX_PROTOCOL_PROFILES = 128
 MAX_JOBS_LIMIT = 8
 MAX_JOBS = max(1, min(MAX_JOBS_LIMIT, _int_env("MAX_JOBS", 1)))
 # Explicit proxy addresses only; never trust arbitrary forwarded headers.
@@ -462,6 +481,80 @@ def get_chat_model() -> str:
     if OPENAI_MODEL:
         return OPENAI_MODEL
     return default_chat_model()
+
+
+def _protocol_profile_id() -> str:
+    return hashlib.sha256(json.dumps([get_base_url().rstrip("/"), get_chat_model()],
+                                      ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _protocol_profiles() -> dict:
+    try:
+        data = json.loads(PROTOCOL_MODEL_LIMITS or "{}")
+        if not isinstance(data, dict):
+            return {}
+        result = {}
+        for key, value in data.items():
+            if not isinstance(key, str) or len(key) != 64 or not isinstance(value, dict):
+                continue
+            ctx, out = value.get("context_tokens"), value.get("output_tokens")
+            if ctx is not None and (type(ctx) is not int or not 4096 <= ctx <= MAX_CONTEXT_TOKENS):
+                continue
+            if out is not None and (type(out) is not int or not 256 <= out <= MAX_OUTPUT_TOKENS):
+                continue
+            if ctx is not None or out is not None:
+                result[key] = {"context_tokens": ctx, "output_tokens": out}
+            if len(result) >= MAX_PROTOCOL_PROFILES:
+                break
+        return result
+    except (ValueError, TypeError):
+        return {}
+
+
+def get_protocol_limits() -> ProtocolLimits:
+    if (snapshot := _model_settings.get()) is not None:
+        return snapshot.protocol_limits
+    with _runtime_lock:
+        profile_id = _protocol_profile_id()
+        saved = _protocol_profiles().get(profile_id, {})
+        context_override = saved.get("context_tokens")
+        output_override = saved.get("output_tokens")
+        context = context_override if context_override is not None else PROTOCOL_CONTEXT_TOKENS
+        default_output = min(PROTOCOL_OUTPUT_TOKENS, context // 4)
+        # Preserve the old default, but an explicit provider limit may be larger
+        # than one quarter of the window. Always leave room for input/framing.
+        output = min(output_override, context - 1024) if output_override is not None else default_output
+        return ProtocolLimits(profile_id, context_override, output_override, context, output,
+                              PROTOCOL_CONTEXT_TOKENS, default_output)
+
+
+def protocol_limits_snapshot() -> dict:
+    with _runtime_lock:
+        limits = get_protocol_limits()
+        return {**limits.__dict__, "model": get_chat_model(),
+                "tokenizer_configured": bool(PROTOCOL_TOKENIZER_PATH)}
+
+
+@_serialized
+def save_protocol_limits(profile_id: str, context_tokens: int | None, output_tokens: int | None) -> None:
+    current = get_protocol_limits()
+    if profile_id != current.profile_id:
+        raise ValueError("Модель или адрес сервера изменились. Обновите настройки и повторите сохранение.")
+    if context_tokens is not None and (type(context_tokens) is not int or not 4096 <= context_tokens <= MAX_CONTEXT_TOKENS):
+        raise ValueError("Размер контекста должен быть от 4096 до 4194304 токенов.")
+    if output_tokens is not None and (type(output_tokens) is not int or not 256 <= output_tokens <= MAX_OUTPUT_TOKENS):
+        raise ValueError("Лимит ответа должен быть от 256 до 262144 токенов.")
+    window = context_tokens if context_tokens is not None else PROTOCOL_CONTEXT_TOKENS
+    if output_tokens is not None and output_tokens > window - 1024:
+        raise ValueError("Оставьте не менее 1024 токенов окна для входа и служебных сообщений.")
+    profiles = _protocol_profiles()
+    if context_tokens is None and output_tokens is None:
+        profiles.pop(profile_id, None)
+    else:
+        if profile_id not in profiles and len(profiles) >= MAX_PROTOCOL_PROFILES:
+            raise ValueError("Достигнут лимит сохранённых профилей моделей.")
+        profiles[profile_id] = {"context_tokens": context_tokens, "output_tokens": output_tokens}
+    _commit_settings({"PROTOCOL_MODEL_LIMITS": json.dumps(profiles, separators=(",", ":"), sort_keys=True)})
 
 
 def get_asr_model() -> str:

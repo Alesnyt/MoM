@@ -13,7 +13,7 @@ from typing import Any
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 
-from . import diagnostics, disk, remote_asr, store, protocol_checkpoint
+from . import diagnostics, disk, remote_asr, store, protocol_checkpoint, protocol_quality, llm_failure
 from .background import run_sync
 from .name_review import review_names
 from .analyze import (
@@ -44,6 +44,10 @@ class EmptyTranscript(RuntimeError):
 
 
 def _failure_code(exc: Exception, stage: str) -> str:
+    if isinstance(exc, llm_failure.ModelResponseError):
+        return exc.kind
+    if isinstance(exc, protocol_quality.ProtocolQualityError):
+        return "quality_review"
     if isinstance(exc, ProtocolOutputLimit):
         return "output_limit"
     if isinstance(exc, ProtocolContextLimit):
@@ -63,14 +67,7 @@ def _failure_code(exc: Exception, stage: str) -> str:
     if isinstance(exc, APIConnectionError):
         return "connection"
     if isinstance(exc, APIStatusError):
-        status = exc.status_code
-        if status == 429:
-            return "rate_limit"
-        if status in (401, 403):
-            return "auth"
-        if status >= 500:
-            return "server"
-        return "request"
+        return llm_failure.classify_exception(exc)["error_kind"]
     if isinstance(exc, MemoryError):
         return "memory_error"
     if isinstance(exc, OSError):
@@ -511,8 +508,14 @@ async def _process_meeting(meeting_id: str) -> None:
         if control.is_stopped(meeting_id):
             await run_sync(control.finish, meeting_id)
             return
-        _note_failure(step, _failure_code(exc, step))
-        log.exception("Встреча остановилась на шаге «%s»", step)
+        code = _failure_code(exc, step)
+        _note_failure(step, code)
+        if step in {"protocol", "name_review"} or isinstance(exc, (APIStatusError, APIConnectionError)):
+            # Provider messages may echo the transcript or credentials. The
+            # structured LLM trace carries the safe failure reason and counts.
+            log.error("Встреча остановилась на шаге %s: code=%s", step, code)
+        else:
+            log.exception("Встреча остановилась на шаге «%s»", step)
         await run_sync(store.finish_processing_error,
             meeting_id,
             status_message="Обработка не удалась",
@@ -601,8 +604,11 @@ async def _transcribe_parts(recognize, audio_path: Path, meeting_id: str, progre
 
 
 def public_error(exc: BaseException) -> str:
-    if isinstance(exc, (ProtocolOutputLimit, ProtocolContextLimit)):
+    if isinstance(exc, (ProtocolOutputLimit, ProtocolContextLimit, protocol_quality.ProtocolQualityError, llm_failure.ModelResponseError)):
         return str(exc)
+    if isinstance(exc, (APIStatusError, APIConnectionError, APITimeoutError)):
+        failure = llm_failure.classify_exception(exc)
+        return llm_failure.public_message(failure["error_kind"], failure["failure_reason"])
     if isinstance(exc, EmptyTranscript):
         return "В записи нет распознанной речи"
     if isinstance(exc, sqlite3.Error):

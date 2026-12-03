@@ -362,6 +362,14 @@ export async function saveModels(chatModel: string): Promise<Health> {
   return response.json();
 }
 
+export async function saveProtocolLimits(profileId: string, contextTokens: number | null, outputTokens: number | null): Promise<Health> {
+  const response = await apiRequest("/api/settings/protocol-limits", {
+    method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ profile_id: profileId, context_tokens: contextTokens, output_tokens: outputTokens }),
+  });
+  return response.json();
+}
+
 export type AsrApiDraft = { base_url: string; api_key: string; model: string };
 
 async function asrRequest(path: string, fields: Partial<AsrApiDraft> & { engine?: string }) {

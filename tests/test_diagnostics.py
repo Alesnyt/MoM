@@ -391,3 +391,46 @@ def test_failure_category_and_api_asr_rtf_are_exported():
     assert result["llm"][0]["error_kind"] == "output_limit"
     assert result["llm"][0]["retry_reason"] == "output_split"
     assert result["llm"][0]["max_tokens"] == 8192
+
+
+
+def test_llm_failure_snapshots_and_events_survive_detail_caps_and_are_sanitized(monkeypatch):
+    monkeypatch.setattr(diag, "MAX_LLM_CALLS", 1)
+    monkeypatch.setattr(diag, "MAX_LLM_EVENTS", 1)
+    secret = "private-input-corp-secret"
+    run = diag.begin_run(secret, "protocol")
+    with diag.run_scope(run):
+        diag.record_llm("protocol", {"call_seq": 1, "outcome": "ok", "error_kind": "none"})
+        diag.record_llm("protocol_part", {
+            "call_seq": 2, "outcome": "error", "error_kind": "context_limit",
+            "limit_side": "context_total", "failure_reason": "context_budget_rejected",
+            "failure_origin": "provider_http", "provider_input_tokens": 30000,
+            "provider_context_tokens": 32768, "max_tokens": 8192, "http_status": 400,
+            "provider_error_code": secret, "raw_error": secret,
+        })
+        diag.record_llm_event({"phase": "protocol", "event": "plan", "strategy": "full"})
+        diag.record_llm_event({"phase": "protocol_review", "event": "validation", "call_seq": 3,
+                               "validation_outcome": "failed", "validation_code": "invalid_evidence",
+                               "raw_response": secret, "trace_ref": secret})
+    diag.finish_run(run, status="error")
+    exported = diag.export_report()["runs"][0]
+    assert len(exported["llm"]) == 1 and exported["dropped"]["llm"] == 1
+    assert len(exported["llm_events"]) == 1 and exported["dropped"]["llm_events"] == 1
+    failure = exported["last_llm_failure"]
+    assert failure["call_seq"] == 2 and failure["provider_input_tokens"] == 30000
+    assert failure["provider_error_code"] == "unknown"
+    assert failure["trace_ref"] == exported["trace_ref"] == run.id[:16]
+    assert exported["last_llm_event_failure"]["validation_code"] == "invalid_evidence"
+    assert exported["llm_failure_counts"] == {"context_limit": 1}
+    assert exported["llm_limit_counts"] == {"context_total": 1}
+    assert secret not in json.dumps(exported)
+    assert diag.summary()["recent_runs"][0]["last_llm_failure"]["call_seq"] == 2
+    # A later database edit must not bypass the allowlist on export either.
+    with sqlite3.connect(diag._path()) as conn:
+        data = json.loads(conn.execute("SELECT payload FROM runs").fetchone()[0])
+        data["last_llm_failure"].update(provider_error_code=secret, raw_error=secret)
+        data["llm_events"][0].update(strategy=secret, prompt=secret)
+        data["trace_ref"] = secret
+        conn.execute("UPDATE runs SET payload=?", (json.dumps(data),))
+    assert secret not in json.dumps(diag.export_report())
+    assert secret not in json.dumps(diag.summary())
