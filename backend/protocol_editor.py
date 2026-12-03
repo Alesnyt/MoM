@@ -192,6 +192,9 @@ async def proofread(fields: dict[str, str], disconnected: Callable[[], Awaitable
             suggestions = []
             try:
                 async with make_client(settings.api_key, timeout=90).with_options(max_retries=0) as client:
+                    # SDK option copies share the HTTP pool but do not retain
+                    # our observer marker. Re-register idempotently on the copy.
+                    llm_metrics.instrument_client(client)
                     for parts in batches(fields):
                         if await disconnected():
                             return []

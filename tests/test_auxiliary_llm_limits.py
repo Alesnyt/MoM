@@ -7,11 +7,14 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+from openai import APIStatusError, AsyncOpenAI, _base_client
 
 from backend import (
     analyze, config, context_budget, diagnostics, llm_metrics, name_review,
     prompts, protocol_editor as editor, store, term_discovery,
 )
+
+httpx = getattr(_base_client, "httpx", None) or _base_client.httpx2
 
 
 @pytest.fixture
@@ -260,3 +263,63 @@ def test_auxiliary_storage_never_blocks_event_loop_or_orphans_cancelled_run(isol
     run, = diagnostics.export_report()["runs"]
     assert run["status"] == ("cancelled" if cancel else "done")
     assert not diagnostics._active
+
+
+@pytest.mark.parametrize("operation", ["proofread", "term_discovery"])
+@pytest.mark.parametrize("status", [200, 429, 503])
+def test_auxiliary_sdk_copies_preserve_transport_observations(isolated, monkeypatch, operation, status):
+    """Use real SDK option copies; a fake returning self conceals lost markers."""
+    requests = []
+
+    async def scenario():
+        async def transport(request):
+            requests.append(request)
+            if status != 200:
+                return httpx.Response(status, json={"error": {
+                    "message": "PRIVATE-PROVIDER-DETAILS", "type": "rate_limit" if status == 429 else "server_error",
+                }})
+            return httpx.Response(200, json={
+                "id": "PRIVATE-REPLY-ID", "object": "chat.completion", "created": 1, "model": "private-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps({
+                    "suggestions": [], "candidates": [],
+                })}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            })
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+            # Exercise make_client -> instrumented SDK -> with_options copy ->
+            # the actual proofread/term helper. No remote connection is opened.
+            monkeypatch.setattr(analyze, "AsyncOpenAI", lambda **kwargs: AsyncOpenAI(http_client=http, **kwargs))
+
+            async def work():
+                if operation == "proofread":
+                    return await editor.proofread({"summary": "Секретный текст PRIVATE-DOCUMENT"}, connected)
+                return await term_discovery.extract([{"id": 0, "turn": 0, "text": "Секретный текст PRIVATE-DOCUMENT"}])
+
+            if status == 200:
+                assert await work() == []
+            elif operation == "proofread":
+                with pytest.raises(editor.HTTPException) as failure:
+                    await work()
+                assert failure.value.status_code == 502
+            else:
+                with pytest.raises(APIStatusError) as failure:
+                    await work()
+                assert failure.value.status_code == status
+            assert http.event_hooks["request"].count(llm_metrics._on_request) == 1
+            assert http.event_hooks["response"].count(llm_metrics._on_response) == 1
+
+    asyncio.run(scenario())
+    run, = diagnostics.export_report()["runs"]
+    call, = run["llm"]
+    assert len(requests) == 1  # max_retries=0 must remain effective.
+    assert call["phase"] == operation and call["http_status"] == status
+    assert call["http_attempts"] == call["sdk_attempts"] == 1
+    assert call["http_4xx_attempts"] == call["http_429_attempts"] == int(status == 429)
+    assert call["http_5xx_attempts"] == int(status == 503)
+    assert call["last_failed_http_status"] == (None if status == 200 else status)
+    assert run["status"] == ("done" if status == 200 else "error")
+    serialized = json.dumps(run)
+    assert all(secret not in serialized for secret in (
+        "PRIVATE-DOCUMENT", "PRIVATE-KEY", "PRIVATE-PROVIDER-DETAILS", "private-provider", "PRIVATE-REPLY-ID",
+    ))

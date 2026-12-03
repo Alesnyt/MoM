@@ -220,6 +220,8 @@ async def extract(parts: list[dict]) -> list[dict]:
                 batches.append(batch)
             found = {}
             async with make_client(settings.api_key, timeout=45).with_options(max_retries=0) as client:
+                # with_options returns a fresh SDK object over the same pool.
+                llm_metrics.instrument_client(client)
                 for batch in batches:
                     kwargs = dict(model=settings.chat_model, temperature=0, max_tokens=output,
                                   messages=[{'role':'system','content':PROMPT}, {'role':'user','content':payload(batch)}],

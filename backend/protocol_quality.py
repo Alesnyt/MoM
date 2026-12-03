@@ -211,6 +211,20 @@ def _quote_position(transcript: str, quote: str, turn: int | None) -> int:
     return locations[0] if len(locations) == 1 else -1
 
 
+def _earlier_anchor(transcript: str, quote: str, turns: list[int]) -> tuple[int | None, int]:
+    """Use the latest uniquely located confirmation among the cited turns.
+
+    Repeating a confirmation in another cited turn is not an ambiguity: the
+    latest occurrence supplies the context for a subsequent cancellation.
+    Duplicate occurrences inside one turn (or unnumbered text) remain invalid.
+    """
+    if not turns:
+        return None, _position(transcript, quote)
+    matches = [(turn, _quote_position(transcript, quote, turn)) for turn in set(turns)]
+    return max((entry for entry in matches if entry[1] >= 0),
+               key=lambda entry: entry[1], default=(None, -1))
+
+
 def _review_result(data: dict, ledger: list[dict]) -> ReviewResult:
     try:
         review = ReviewResult.model_validate(data)
@@ -272,18 +286,16 @@ def validated_supersessions(data: dict, ledger: list[dict], transcript: str) -> 
                 or entry.kind not in {"cancelled", "replaced"}):
             raise ProtocolQualityError("invalid_evidence")
         old_quote = entry.earlier_quote or ""
-        earlier = [_quote_position(transcript, old_quote, turn) for turn in candidate["turns"]] if candidate["turns"] else [_position(transcript, old_quote)]
-        positions = [position for position in earlier if position >= 0]
+        earlier_turn, earlier = _earlier_anchor(transcript, old_quote, candidate["turns"])
         later = _quote_position(transcript, entry.later_quote, entry.later_turn)
         # Both anchors must be real and unambiguous. Character offsets permit
         # a correction inside one long speaker turn without inventing turn IDs.
-        if len(positions) != 1 or later < positions[0] + len(old_quote):
+        if earlier < 0 or later < earlier + len(old_quote):
             raise ProtocolQualityError("invalid_evidence")
         if candidate["turns"]:
             last_turn = max(candidate["turns"])
             if (entry.later_turn is None or entry.later_turn < last_turn
-                    or entry.later_turn == last_turn
-                    and _quote_position(transcript, old_quote, last_turn) != positions[0]):
+                    or entry.later_turn == last_turn and earlier_turn != last_turn):
                 raise ProtocolQualityError("invalid_evidence")
         if entry.kind == "replaced":
             replacement = by_id.get(entry.replacement_id)
@@ -484,8 +496,11 @@ async def _verify_changes(client, transcript: str, ledger: list[dict], additions
         if operation["kind"] == "add":
             anchors = [(anchor["quote"], anchor["turn"]) for anchor in operation["candidate"]["evidence"]]
         else:
-            early_turn = next((turn for turn in operation["candidate"]["turns"]
-                               if _quote_position(transcript, operation["earlier_quote"], turn) >= 0), None)
+            early_turn, earlier = _earlier_anchor(
+                transcript, operation["earlier_quote"], operation["candidate"]["turns"],
+            )
+            if earlier < 0:
+                raise ProtocolQualityError("invalid_evidence")
             anchors = [(operation["earlier_quote"], early_turn), (operation["later_quote"], operation["later_turn"])]
         # The verifier sees source context, not the reviewer's rationale. Keep
         # exact anchors intact and mark excerpts explicitly; never truncate an

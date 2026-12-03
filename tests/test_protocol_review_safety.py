@@ -67,6 +67,49 @@ def test_cancellation_cannot_override_a_later_reaffirmation():
         quality.validated_supersessions(data, ledger, text)
 
 
+def test_repeated_identical_confirmations_use_latest_context_for_cancellation():
+    old, cancel = "Утвердили запуск.", "Запуск полностью отменили."
+    text = (f"[реплика 1] {old}\n[реплика 2] " + "Обсуждение бюджета. " * 40
+            + f"\n[реплика 3] {old}\n[реплика 4] {cancel}")
+    combined = complete_protocol({"decisions": ["Запуск"],
+        "decision_sources": [{"decision": "Запуск", "turns": [1, 3]}]})
+    change = {"id": "D1", "kind": "cancelled", "earlier_quote": old,
+              "later_turn": 4, "later_quote": cancel}
+    excerpts = []
+
+    async def create(**kwargs):
+        body = kwargs["messages"][1]["content"]
+        if quality.VERIFY_MARKER in body:
+            data = json.loads(body.split("\nДАННЫЕ JSON:\n")[1])
+            excerpts.extend(data["source_excerpts"])
+            return response(quality_response(body))
+        return response(quality_response(body, superseded=[change]))
+
+    assert reconcile(create, text, combined)["decisions"] == []
+    assert "[реплика 3]" in excerpts[0] and "[реплика 1]" not in excerpts[0]
+
+
+def test_cancellation_between_identical_confirmations_is_rejected():
+    old, cancel = "Утвердили запуск.", "Запуск полностью отменили."
+    text = f"[реплика 1] {old}\n[реплика 2] {cancel}\n[реплика 3] {old}"
+    ledger = [{"id": "D1", "type": "decision", "text": "Запуск", "turns": [1, 3]}]
+    data = review_data(["D1"], superseded=[{"id": "D1", "kind": "cancelled",
+        "earlier_quote": old, "later_turn": 2, "later_quote": cancel}])
+    with pytest.raises(quality.ProtocolQualityError):
+        quality.validated_supersessions(data, ledger, text)
+
+
+@pytest.mark.parametrize("numbered", [False, True])
+def test_duplicate_quote_inside_one_source_still_has_no_unique_anchor(numbered):
+    old, cancel = "Утвердили запуск.", "Запуск полностью отменили."
+    text = ("[реплика 1] " if numbered else "") + f"{old} {old} {cancel}"
+    ledger = [{"id": "D1", "type": "decision", "text": "Запуск", "turns": [1] if numbered else []}]
+    data = review_data(["D1"], superseded=[{"id": "D1", "kind": "cancelled", "earlier_quote": old,
+        "later_turn": 1 if numbered else None, "later_quote": cancel}])
+    with pytest.raises(quality.ProtocolQualityError):
+        quality.validated_supersessions(data, ledger, text)
+
+
 def test_unrelated_later_quote_is_rejected_by_independent_verifier():
     text = "[реплика 1] Утвердили запуск продукта.\n[реплика 2] Отменяем покупку стульев."
     combined = complete_protocol({"decisions": ["Запуск продукта"],
