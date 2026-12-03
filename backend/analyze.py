@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import re
@@ -367,6 +368,17 @@ def json_format_unsupported(exc: BadRequestError) -> bool:
     return format_named and unsupported
 
 
+class ProtocolOutputLimit(ValueError):
+    """A successful transport response that is not a complete protocol."""
+
+    def __init__(self):
+        super().__init__("Модель исчерпала лимит ответа. Протокол не сохранён: проверьте PROTOCOL_OUTPUT_TOKENS или сократите запись.")
+
+
+MAX_PROTOCOL_SPLIT_DEPTH = 6
+MAX_PROTOCOL_RECOVERY_SPLITS = 128
+
+
 async def analyze_transcript(
     client: AsyncOpenAI, transcript: str, title_hint: str | None, *, system_prompt: str | None = None,
 ) -> dict[str, Any]:
@@ -404,7 +416,7 @@ async def analyze_transcript(
             **_chat_kwargs(),
         )
     if getattr(response.choices[0], "finish_reason", None) == "length":
-        raise ValueError("Модель исчерпала лимит ответа. Протокол не сохранён: увеличьте окно контекста или сократите запись.")
+        raise ProtocolOutputLimit()
     content = response.choices[0].message.content or "{}"
     return _parse_result(content)
 
@@ -480,17 +492,18 @@ def _with_sources(result: dict, allowed: set[int]) -> dict:
 
 
 def _merge_locally(parts: list[dict]) -> dict:
-    combined = {**parts[0]}
+    combined = {**copy.deepcopy(parts[0])}
     combined["summary"] = "\n\n".join(dict.fromkeys(part["summary"] for part in parts if part.get("summary")))
     for field in ("participants", "key_points", "decisions", "decision_sources", "action_items"):
-        combined[field] = [item for part in parts for item in part.get(field, [])]
+        combined[field] = [copy.deepcopy(item) for part in parts for item in part.get(field, [])]
     combined["participants"] = list(dict.fromkeys(combined["participants"]))
     combined["mom"] = {
         "agenda": [item for part in parts for item in part.get("mom", {}).get("agenda", [])],
         "next_meeting": next((part["mom"]["next_meeting"] for part in reversed(parts)
                               if part.get("mom", {}).get("next_meeting")), None),
     }
-    return deduplicate(combined)
+    # Restore citations from exact duplicates removed by deduplicate.
+    return _retain_grounded_items(combined, parts)
 
 
 def _retain_grounded_items(result: dict, parts: list[dict]) -> dict:
@@ -583,12 +596,13 @@ async def analyze_long_transcript(
     if budget < 256:
         raise ValueError("Промпт не помещается в окно контекста. Проверьте PROTOCOL_CONTEXT_TOKENS, настройте локальный токенизатор или сократите промпт.")
     chunks = _transcript_chunks(transcript, budget, count)
-    pending = deque((chunk, 0) for chunk in chunks)
+    pending = deque((chunk, 0, "none") for chunk in chunks)
     total = len(chunks)
+    recovery_splits = 0
     parts = []
     allowed: set[int] = set()
     while pending:
-        chunk, depth = pending.popleft()
+        chunk, depth, retry_reason = pending.popleft()
         index = len(parts) + 1
         if on_part:
             await run_sync(on_part, index, total)
@@ -598,21 +612,29 @@ async def analyze_long_transcript(
         prompt = roster + intro + (_SOURCE_INSTRUCTIONS if sources else "") + chunk
         try:
             with llm_metrics.request_scope("protocol_part" if total > 1 else "protocol",
-                                           "context_split" if depth else "none"):
+                                           retry_reason):
                 summary = await analyze_transcript(client, prompt, title_hint, system_prompt=system_prompt)
-        except BadRequestError as exc:
-            if not context_budget.context_rejected(exc):
+        except (BadRequestError, ProtocolOutputLimit) as exc:
+            output_limited = isinstance(exc, ProtocolOutputLimit)
+            if not output_limited and not context_budget.context_rejected(exc):
                 raise
-            # Estimates cannot know every proprietary tokenizer. Retry only the
-            # rejected part; keep successful summaries and every source turn.
-            if depth >= 6 or count(chunk) <= 128:
+            # Retry only the failed fragment. An output limit is different from
+            # a provider context rejection, but both benefit from smaller input.
+            # Never parse/publish a truncated completion, even if it is valid JSON.
+            if depth >= MAX_PROTOCOL_SPLIT_DEPTH or count(chunk) <= 128 or recovery_splits >= MAX_PROTOCOL_RECOVERY_SPLITS:
+                if output_limited:
+                    raise
                 raise ValueError("Запрос не помещается в контекст модели. Проверьте лимит контекста и локальный токенизатор или сократите промпт.") from exc
             smaller = _transcript_chunks(chunk, max(64, count(chunk) // 2), count)
             if len(smaller) < 2:
+                if output_limited:
+                    raise
                 raise ValueError("Модель отклонила контекст. Сократите промпт или уточните токенизатор модели.") from exc
             total += len(smaller) - 1
-            pending.extendleft((part, depth + 1) for part in reversed(smaller))
-            log.info("Контекст модели: делю отклонённый фрагмент на %s частей", len(smaller))
+            recovery_splits += 1
+            reason = "output_split" if output_limited else "context_split"
+            pending.extendleft((part, depth + 1, reason) for part in reversed(smaller))
+            log.info("Лимит модели (%s): делю фрагмент на %s частей", reason, len(smaller))
             continue
         parts.append(_with_sources(summary, sources))
 
@@ -637,11 +659,12 @@ async def analyze_long_transcript(
             try:
                 with llm_metrics.request_scope("protocol_merge"):
                     result = await analyze_transcript(client, roster + _MERGE_INSTRUCTIONS + payload, title_hint, system_prompt=system_prompt)
-            except BadRequestError as exc:
-                if not context_budget.context_rejected(exc):
+            except (BadRequestError, ProtocolOutputLimit) as exc:
+                if not isinstance(exc, ProtocolOutputLimit) and not context_budget.context_rejected(exc):
                     raise
-                # The provider uses a tighter tokenizer/window. Preserve every
-                # intermediate result rather than truncate it or retry forever.
+                # All intermediate results are complete. A local merge avoids
+                # losing decisions/tasks or retrying the same oversized JSON.
+                log.info("Лимит модели при объединении: использую локальное объединение")
                 return _with_sources(_merge_locally(parts), allowed)
             merged.append(_with_sources(_retain_grounded_items(_with_sources(result, allowed), group), allowed))
         if len(merged) == len(parts):
