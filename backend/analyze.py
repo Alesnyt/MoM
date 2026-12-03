@@ -673,7 +673,7 @@ async def analyze_long_transcript(
 
     if budget < 256:
         local_limit()
-        raise ValueError("Промпт не помещается в окно контекста. Проверьте PROTOCOL_CONTEXT_TOKENS, настройте локальный токенизатор или сократите промпт.")
+        raise ProtocolContextLimit()
     single_budget = budget
     # Allow the whole transcript first; reserve part-only instructions and
     # neighbour context only when splitting really becomes necessary.

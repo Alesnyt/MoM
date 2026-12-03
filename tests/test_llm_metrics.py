@@ -166,6 +166,8 @@ def test_actual_sdk_retry_is_observed_without_network(observations):
     data = observations[0][1]
     assert data["http_attempts"] == data["sdk_attempts"] == 2
     assert data["http_status"] == 200 and data["outcome"] == "ok"
+    assert data["http_4xx_attempts"] == 1 and data["http_429_attempts"] == 1
+    assert data["last_failed_http_status"] == 429
     assert len(observations) == 1
     assert "private" not in json.dumps(observations)
 
@@ -213,3 +215,172 @@ def test_length_is_recorded_as_error_without_changing_provider_response(observat
     assert data["outcome"] == "error"
     assert data["retry_reason"] == "output_split"
     assert data["max_tokens"] == 8192
+
+
+
+def _provider_error(message, *, code=None, param=None, status=400, **fields):
+    from openai import APIStatusError
+
+    return APIStatusError(message, response=httpx.Response(status, request=httpx.Request("POST", "https://private.test/secret")),
+                          body={"error": {"message": message, "code": code, "param": param, **fields}})
+
+
+@pytest.mark.parametrize("message,code,param,extra,status,kind,side,reason,counts", [
+    ("This model's maximum context length is 32768 tokens. However, you requested 40768 tokens (32576 in the messages, 8192 in the completion).",
+     "context_length_exceeded", None, {}, 400, "context_limit", "context_total", "context_budget_rejected",
+     {"provider_context_tokens": 32768, "provider_input_tokens": 32576, "provider_total_tokens": 40768,
+      "provider_requested_output_tokens": 8192}),
+    ("This model's maximum context length is 32768 tokens. Your messages resulted in 40000 tokens.",
+     "context_length_exceeded", None, {}, 400, "context_limit", "input", "input_budget_rejected",
+     {"provider_context_tokens": 32768, "provider_input_tokens": 40000}),
+    ("Input tokens exceed configured limit.", "prompt_too_long", "messages", {"input_tokens": 12000, "max_input_tokens": 8192},
+     400, "context_limit", "input", "input_budget_rejected", {"provider_input_tokens": 12000, "provider_max_input_tokens": 8192}),
+    ("max_tokens is too large: 8192. This model's maximum context length is 32768 tokens and your request has 30000 input tokens.",
+     "invalid_request_error", "max_tokens", {}, 400, "context_limit", "context_total", "context_budget_rejected",
+     {"provider_context_tokens": 32768, "provider_input_tokens": 30000, "provider_requested_output_tokens": 8192}),
+    ("Maximum output tokens: 4096; requested max_tokens: 8192. Model maximum context length is 98304 tokens.",
+     "max_output_tokens_exceeded", "max_tokens", {}, 400, "output_limit", "output", "output_budget_rejected",
+     {"provider_max_output_tokens": 4096, "provider_requested_output_tokens": 8192, "provider_context_tokens": 98304}),
+    ("max_tokens is too large: 16384", "invalid_max_tokens", "max_tokens", {}, 400,
+     "output_limit", "output", "output_budget_rejected", {"provider_requested_output_tokens": 16384}),
+    ("Request entity too large", None, None, {}, 413, "payload_limit", "request_bytes", "payload_too_large", {}),
+    ("maximum context length 8192 tokens", None, None, {}, 429, "rate_limit", "none", "rate_limited", {}),
+    ("maximum context length 8192 tokens", None, None, {}, 503, "server", "none", "provider_server_error", {}),
+    ("Unknown gateway refusal", "internal-private-code", None, {}, 400, "request", "unknown", "http_rejected", {}),
+])
+def test_provider_rejection_records_evidence_not_prompt(observations, caplog, message, code, param, extra,
+                                                        status, kind, side, reason, counts):
+    from backend import llm_failure
+
+    secret = "corp-secret-987654321"
+    exc = _provider_error(message + " " + secret, code=code, param=param, status=status, **extra)
+    create = AsyncMock(side_effect=exc)
+    with caplog.at_level("INFO", logger="mom.llm.metrics"):
+        with pytest.raises(type(exc)):
+            asyncio.run(llm_metrics.completion(client_for(create), model=secret,
+                messages=[{"role": "system", "content": "system"}, {"role": "user", "content": secret}], max_tokens=8192))
+    record = observations[0][1]
+    assert record["error_kind"] == kind and record["failure_reason"] == reason
+    assert record["limit_side"] == side
+    assert record["http_status"] == status
+    assert record["outcome"] == "error"
+    assert record["prompt_tokens"] is None and record["completion_tokens"] is None
+    assert record["estimated_input_tokens"] > 0 and record["max_tokens"] == 8192
+    for key, value in counts.items():
+        assert record[key] == value, key
+    assert "llm_request_start" in caplog.text and "llm_request_end" in caplog.text
+    assert secret not in caplog.text and secret not in json.dumps(record)
+    assert "internal-private-code" not in caplog.text
+    assert (llm_failure.classify_exception(exc)["error_kind"] == "context_limit") == (kind == "context_limit")
+
+
+@pytest.mark.parametrize("actual,cap_reached,context_reached", [
+    (8192, "yes", "no"), (4096, "no", "yes"), (None, "unknown", "unknown"),
+])
+def test_generation_length_distinguishes_known_output_cap_and_context(observations, monkeypatch,
+                                                                actual, cap_reached, context_reached):
+    monkeypatch.setattr(config, "PROTOCOL_CONTEXT_TOKENS", 98304)
+    monkeypatch.setattr(config, "PROTOCOL_MODEL_LIMITS", "")
+    usage = None if actual is None else SimpleNamespace(
+        prompt_tokens=94208 if actual == 4096 else 30000, completion_tokens=actual,
+        total_tokens=98304 if actual == 4096 else 38192)
+    result = response(usage=usage, finish="length", content="private reasoning omitted")
+    asyncio.run(llm_metrics.completion(client_for(AsyncMock(return_value=result)), max_tokens=8192, messages=[]))
+    record = observations[0][1]
+    assert record["failure_reason"] == "generation_truncated" and record["limit_side"] == "output"
+    assert record["limit_evidence"] == "finish_reason"
+    assert record["output_cap_reached"] == cap_reached
+    assert record["configured_context_cap_reached"] == context_reached
+    assert record["completion_tokens"] == actual
+    assert record["estimated_output_text_tokens"] is not None
+
+
+@pytest.mark.parametrize("reply,kind,reason", [
+    (SimpleNamespace(choices=[], base_resp={"status_code": 1002, "status_msg": "gateway-secret"}), "other", "provider_error"),
+    (SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="", refusal="gateway-secret"))]),
+     "model_refusal", "explicit_refusal"),
+    (response(finish="content_filter"), "model_refusal", "content_filter"),
+    (SimpleNamespace(choices=[]), "empty_response", "empty_choices"),
+    (response(content=""), "empty_response", "empty_content"),
+])
+def test_200_response_error_is_classified_without_exposing_content(observations, reply, kind, reason):
+    asyncio.run(llm_metrics.completion(client_for(AsyncMock(return_value=reply)), messages=[]))
+    record = observations[0][1]
+    assert record["outcome"] == "error" and record["error_kind"] == kind
+    assert record["failure_reason"] == reason and record["failure_origin"] == "provider_response"
+    assert "gateway-secret" not in json.dumps(record)
+    if getattr(reply, "base_resp", None):
+        assert record["provider_error_number"] == 1002
+
+
+def test_validation_failure_is_linked_to_successful_transport(observations, monkeypatch):
+    events = []
+    monkeypatch.setattr(diagnostics, "record_llm_event", events.append)
+    with pytest.raises(json.JSONDecodeError):
+        asyncio.run(analyze.analyze_transcript(
+            client_for(AsyncMock(return_value=response(content="not-json-private"))), "private transcript", None,
+            system_prompt="JSON only"))
+    record = observations[0][1]
+    assert record["outcome"] == "ok"  # HTTP/finish success is not validation success.
+    event = events[-1]
+    assert event["event"] == "validation" and event["validation_outcome"] == "failed"
+    assert event["validation_code"] == "invalid_json"
+    assert event["failure_origin"] == "application_validation"
+    assert event["call_seq"] == record["call_seq"]
+    assert "not-json-private" not in json.dumps(events)
+
+
+def test_planning_and_output_split_trace_correlate_with_the_failed_call(observations, monkeypatch):
+    from tests.protocol_quality_fixtures import is_review, quality_response
+
+    events = []
+    monkeypatch.setattr(diagnostics, "record_llm_event", events.append)
+    monkeypatch.setattr(config, "PROTOCOL_MODEL_LIMITS", "")
+    monkeypatch.setattr(config, "PROTOCOL_CONTEXT_TOKENS", 8192)
+    monkeypatch.setattr(config, "PROTOCOL_OUTPUT_TOKENS", 2048)
+    monkeypatch.setattr(config, "PROTOCOL_TOKENIZER_PATH", "")
+    monkeypatch.setattr(prompts, "snapshot", lambda: {"protocol_prompt": "Return JSON"})
+    count = 0
+
+    async def create(**kwargs):
+        nonlocal count
+        count += 1
+        body = kwargs["messages"][1]["content"]
+        if count == 1:
+            return response(finish="length", usage=SimpleNamespace(
+                prompt_tokens=1000, completion_tokens=2048, total_tokens=3048))
+        data = quality_response(body) if is_review(body) else {"summary": "Part", "revision_events": []}
+        return response(content=json.dumps(data))
+
+    asyncio.run(analyze.analyze_long_transcript(client_for(create), "Я" * 2400, None))
+    first = observations[0][1]
+    plan = next(event for event in events if event["event"] == "plan")
+    recovery = next(event for event in events if event.get("strategy") == "split_output")
+    assert plan["strategy"] == "full" and plan["planned_parts"] == 1
+    assert plan["transcript_tokens_estimate"] == 2400
+    assert recovery["call_seq"] == first["call_seq"]
+    assert recovery["limit_side"] == "output" and recovery["completion_tokens"] == 2048
+    assert recovery["new_parts"] >= 2
+    parts = [record for phase, record in observations if phase == "protocol_part"]
+    assert parts and all(record["split_depth"] >= 1 and record["retry_reason"] == "output_split" for record in parts)
+    assert any(phase == "protocol_review" for phase, _ in observations)
+    assert any(event.get("validation_outcome") == "passed" for event in events)
+
+
+def test_local_preflight_limit_is_not_a_provider_call(observations, monkeypatch):
+    events = []
+    monkeypatch.setattr(diagnostics, "record_llm_event", events.append)
+    monkeypatch.setattr(config, "PROTOCOL_MODEL_LIMITS", "")
+    monkeypatch.setattr(config, "PROTOCOL_CONTEXT_TOKENS", 4096)
+    monkeypatch.setattr(config, "PROTOCOL_OUTPUT_TOKENS", 1024)
+    monkeypatch.setattr(config, "PROTOCOL_TOKENIZER_PATH", "")
+    monkeypatch.setattr(prompts, "snapshot", lambda: {"protocol_prompt": "Я" * 4096})
+    create = AsyncMock()
+    with pytest.raises(ValueError, match="контекст"):
+        asyncio.run(analyze.analyze_long_transcript(client_for(create), "Я" * 100, None))
+    assert observations == [] and create.await_count == 0
+    issue = events[-1]
+    assert issue["event"] == "local_limit" and issue["failure_origin"] == "local_preflight"
+    assert issue["limit_side"] == "context_total"
+    assert issue["estimated_context_overflow_tokens"] > 0
+    assert "call_seq" not in issue

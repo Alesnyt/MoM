@@ -56,7 +56,7 @@ TOKEN_FIELDS = {
     "provider_output_tokens": ("completion_tokens", "output_tokens"),
     "provider_requested_output_tokens": ("requested_max_tokens", "requested_output_tokens", "requested_completion_tokens"),
     "provider_total_tokens": ("total_tokens", "requested_total_tokens", "requested_tokens"),
-    "provider_context_tokens": ("max_context_length", "maximum_context_length", "max_model_len", "context_window", "context_limit"),
+    "provider_context_tokens": ("max_context_length", "maximum_context_length", "max_model_len", "context_window", "context_limit", "max_context_tokens", "context_window_tokens"),
     "provider_max_input_tokens": ("max_input_tokens", "prompt_token_limit"),
     "provider_max_output_tokens": ("max_output_tokens", "max_completion_tokens", "completion_token_limit"),
 }
@@ -72,7 +72,8 @@ _PATTERNS = {
     "provider_input_tokens": (
         _NUMBER + r"\s+(?:input|prompt) tokens?\b",
         _NUMBER + r"\s+in the (?:messages|prompt)\b",
-        r"\b(?:input|prompt) tokens?\s*(?:is|:|=)\s*" + _NUMBER,
+        r"\b(?:input|prompt)[_ ]tokens?\s*(?:is|:|=)\s*" + _NUMBER,
+        r"\b(?:your )?(?:messages|prompt|input) (?:resulted in|contains?|has|have)\s+" + _NUMBER + r"\s+tokens?\b",
     ),
     "provider_requested_output_tokens": (
         _NUMBER + r"\s+in the completion\b",
@@ -87,6 +88,7 @@ _PATTERNS = {
     ),
     "provider_max_output_tokens": (
         r"\b(?:maximum|max|allowed) (?:output|completion|generation) (?:length|tokens?)(?: is| of|:|=)?\s*" + _NUMBER,
+        r"\b(?:max_tokens|max_completion_tokens|max_output_tokens)\s+(?:cannot exceed|must be (?:less than or equal to|at most|no more than|<=))\s*" + _NUMBER,
     ),
 }
 
@@ -206,6 +208,19 @@ def _classification(details: dict, raw: str, status: int | None, *, origin: str)
     if (input_tokens is not None and
             ((max_input is not None and input_tokens > max_input) or (context is not None and input_tokens > context))):
         return result("context_limit", "input_budget_rejected", "input", "provider_counts")
+    # Explicit input/output caps take precedence over generic window language.
+    max_output = details.get("provider_max_output_tokens")
+    if (code in OUTPUT_CODES - {"invalid_max_tokens"}
+            or (output is not None and max_output is not None and output > max_output)):
+        return result("output_limit", "output_budget_rejected", "output",
+                      "provider_code" if code in OUTPUT_CODES else "provider_counts")
+    input_message = any(term in raw for term in (
+        "input tokens exceed", "too many input tokens", "prompt is too long", "input is too long",
+        "prompt length exceeds", "input length exceeds", "prompt token limit exceeded",
+        "maximum input length", "maximum prompt length",
+    ))
+    if input_message:
+        return result("context_limit", "input_budget_rejected", "input", "provider_message")
     context_message = any(term in raw for term in (
         "maximum context length", "context window exceeded", "context length exceeded", "context length is exceeded",
         "maximum context window", "max_model_len", "exceeds the context window", "exceed the model's context",
@@ -214,13 +229,6 @@ def _classification(details: dict, raw: str, status: int | None, *, origin: str)
     if code in CONTEXT_CODES or context_message or (context is not None and total is not None and total > context):
         evidence = "provider_code" if code in CONTEXT_CODES else "provider_message" if context_message else "provider_counts"
         return result("context_limit", "context_budget_rejected", "context_total", evidence)
-    input_message = any(term in raw for term in (
-        "input tokens exceed", "too many input tokens", "prompt is too long", "input is too long",
-        "prompt length exceeds", "input length exceeds", "prompt token limit exceeded",
-        "maximum input length", "maximum prompt length",
-    ))
-    if input_message:
-        return result("context_limit", "input_budget_rejected", "input", "provider_message")
     if code in OUTPUT_CODES or any(term in raw for term in (
         "max_tokens is too large", "max_completion_tokens is too large", "max_output_tokens is too large",
         "max_tokens must be", "max_completion_tokens must be", "max_output_tokens must be",

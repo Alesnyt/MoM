@@ -152,7 +152,11 @@ def event(kind: str, *, phase: str | None = None, link: bool = False, **values: 
         record = llm_schema.clean({
             **_trace(), **(_details.get() or {}),
             **({key: current[key] for key in ("call_seq", "limit_side", "failure_reason", "failure_origin",
-                                               "error_kind", "limit_evidence") if key in current} if current is not None else {}),
+                                               "error_kind", "limit_evidence", "prompt_tokens", "completion_tokens",
+                                               "total_tokens", "max_tokens", "estimated_input_tokens",
+                                               "configured_context_tokens", "provider_input_tokens",
+                                               "provider_context_tokens", "provider_requested_output_tokens")
+                if key in current} if current is not None else {}),
             **values, "event": kind,
             "phase": phase or (current["phase"] if current is not None else _scope.get()[0]),
         })
