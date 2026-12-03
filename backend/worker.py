@@ -5,7 +5,7 @@ import logging
 import time
 
 from . import config, diarize, gigaam_asr, local_asr, mail, retention, store
-from . import background, control, corporate_context, glossary, term_discovery, calendar_service
+from . import background, control, corporate_context, glossary, term_discovery, calendar_service, monitoring
 from .logctx import meeting_scope
 from .performance import record_outcome
 from .pipeline import process_meeting
@@ -33,10 +33,17 @@ def _unload_idle_asr() -> None:
     stats = store.queue_stats()
     if stats["active"] or stats["waiting"]:
         return
+    def rss():
+        try:
+            return monitoring._process_totals()[1]
+        except Exception:
+            return None
+
+    before = rss()
     local_asr.unload()
     gigaam_asr.unload()
     diarize.unload()
-    log.info("Локальный ASR выгружен после простоя очереди")
+    log.info("Локальные модели выгружены после простоя очереди; rss_before_bytes=%s rss_after_bytes=%s", before, rss())
 
 
 async def run_worker(stop: asyncio.Event) -> None:

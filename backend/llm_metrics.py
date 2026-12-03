@@ -175,9 +175,12 @@ async def completion(client: Any, *, phase: str | None = None,
                     finish = raw_finish if isinstance(raw_finish, str) and raw_finish in {
                         "stop", "length", "tool_calls", "content_filter", "function_call",
                     } else "other"
+            if outcome == "ok" and finish == "length":
+                outcome, error_kind = "error", "output_limit"
             has_hooks = getattr(client, "_mom_metrics_hooks", False) is True
             diagnostics.record_llm(phase or current_phase, {
                 "seconds": elapsed, "input_chars": chars, "input_messages": messages,
+                "max_tokens": _integer(kwargs.get("max_tokens")),
                 **_usage(response), "finish_reason": finish, "outcome": outcome,
                 "error_kind": error_kind,
                 "http_status": status if status is not None and 100 <= status <= 599 else observed.status,

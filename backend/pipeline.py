@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import sqlite3
 import shutil
 import threading
 import time
@@ -9,11 +11,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import diagnostics, disk, remote_asr, store
+from openai import APIConnectionError, APIStatusError, APITimeoutError
+
+from . import diagnostics, disk, remote_asr, store, protocol_checkpoint
 from .background import run_sync
 from .name_review import review_names
 from .analyze import (
     analyze_long_transcript,
+    ProtocolContextLimit,
+    ProtocolOutputLimit,
     make_client,
     local_asr_slot,
     merge_transcripts,
@@ -31,6 +37,54 @@ from .performance import record_outcome, stage_timer
 from .speakers import assign_speakers, render_transcript, speaker_spans
 
 log = logging.getLogger("mom.pipeline")
+
+
+class EmptyTranscript(RuntimeError):
+    pass
+
+
+def _failure_code(exc: Exception, stage: str) -> str:
+    if isinstance(exc, ProtocolOutputLimit):
+        return "output_limit"
+    if isinstance(exc, ProtocolContextLimit):
+        return "context_limit"
+    if isinstance(exc, EmptyTranscript):
+        return "empty_transcript"
+    if isinstance(exc, sqlite3.Error):
+        return "storage_error"
+    if isinstance(exc, json.JSONDecodeError):
+        return "invalid_json"
+    if isinstance(exc, (AudioError, remote_asr.AsrServiceError)):
+        return "audio_error"
+    if isinstance(exc, disk.DiskError):
+        return "disk_space"
+    if isinstance(exc, (APITimeoutError, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, APIConnectionError):
+        return "connection"
+    if isinstance(exc, APIStatusError):
+        status = exc.status_code
+        if status == 429:
+            return "rate_limit"
+        if status in (401, 403):
+            return "auth"
+        if status >= 500:
+            return "server"
+        return "request"
+    if isinstance(exc, MemoryError):
+        return "memory_error"
+    if isinstance(exc, OSError):
+        return "storage_error" if stage in {"transcript_save", "result_save"} else "io_error"
+    if isinstance(exc, ValueError):
+        return "invalid_result" if stage == "protocol" else "invalid_data"
+    return "other"
+
+
+def _note_failure(stage: str, code: str) -> None:
+    try:
+        diagnostics.record_failure(stage, code)
+    except Exception:
+        log.debug("Performance error category unavailable")
 
 
 class _Progress:
@@ -209,8 +263,9 @@ async def _process_with_diagnostics(meeting_id: str, run) -> None:
     except asyncio.CancelledError:
         outcome = "interrupted"
         raise
-    except Exception:
+    except Exception as exc:
         outcome = "error"
+        _note_failure("worker", _failure_code(exc, "worker"))
         raise
     finally:
         stop.set()
@@ -235,6 +290,7 @@ async def _process_meeting(meeting_id: str) -> None:
         return
     api_key = config.get_api_key()
     if not api_key:
+        _note_failure("setup", "missing_key")
         await run_sync(store.finish_processing_error,
             meeting_id,
             status_message="Нет ключа OpenAI",
@@ -252,13 +308,13 @@ async def _process_meeting(meeting_id: str) -> None:
     client = make_client(api_key)
     progress = _Progress(meeting_id)
     resume = has_saved_transcript(meeting)
-    step = "старт"
+    step = "setup"
     log.info("старт file=%s resume=%s", meeting.get("filename") or "", resume)
 
     try:
         if resume:
             transcript = meeting["transcript"].strip()
-            step = "протокол"
+            step = "protocol"
             log.info("шаг: протокол, расшифровка уже сохранена, символов %s", len(transcript))
             await run_sync(progress.set, 88, "Продолжаю с готовой расшифровки", status="analyzing", force=True)
         else:
@@ -266,17 +322,19 @@ async def _process_meeting(meeting_id: str) -> None:
             if not src.exists():
                 src = next(UPLOAD_DIR.glob(f"{meeting_id}.*"), None)
             if not src or not src.exists():
+                _note_failure("audio_prepare", "missing_recording")
                 await run_sync(store.finish_processing_error,
                     meeting_id,
                     status_message="Исходный файл не найден",
                     error="Запись исчезла с диска до начала обработки",
                 )
                 return
-            step = "извлечение"
+            step = "audio_prepare"
             log.info("шаг: извлечение %s", src.name)
             try:
                 await run_sync(disk.ensure_space)
             except disk.DiskError as exc:
+                _note_failure("audio_prepare", "disk_space")
                 log.warning("нет места: %s", exc)
                 await run_sync(store.finish_processing_error,
                     meeting_id,
@@ -298,7 +356,7 @@ async def _process_meeting(meeting_id: str) -> None:
             known_turns: list | None = None
             known_note: str | None = None
             if config.is_gigaam_asr(asr_model) and await run_sync(diarization_available):
-                step = "спикеры"
+                step = "diarization"
                 log.info("шаг: спикеры до расшифровки")
                 await run_sync(progress.set, 20, "Размечаю спикеров", status="transcribing", force=True)
                 try:
@@ -319,7 +377,7 @@ async def _process_meeting(meeting_id: str) -> None:
                     raise control.ProcessingStopped()
                 spans = speaker_spans(known_turns or [])
                 if spans:
-                    step = "расшифровка"
+                    step = "asr"
                     log.info("шаг: расшифровка по голосам, реплик %s", len(spans))
                     await run_sync(progress.set, 30, "Расшифровываю реплики по голосам", status="transcribing", force=True)
 
@@ -341,7 +399,7 @@ async def _process_meeting(meeting_id: str) -> None:
                     voiced["note"] = known_note
                     voiced["text"] = render_transcript(voiced)
             if voiced is None:
-                step = "расшифровка"
+                step = "asr"
                 log.info("шаг: расшифровка model=%s", asr_model)
                 hints = await run_sync(context.hotwords, meeting["title"] + "\n" + calendar_hint)
                 payload = await _transcribe(client, audio_path, meeting_id, duration, progress, asr_model=asr_model,
@@ -351,7 +409,7 @@ async def _process_meeting(meeting_id: str) -> None:
                     voiced["note"] = known_note
                     voiced["text"] = render_transcript(voiced)
                 else:
-                    step = "спикеры"
+                    step = "diarization"
                     log.info("шаг: спикеры")
                     await run_sync(progress.set, 86, "Размечаю спикеров", status="transcribing", force=True)
                     async with local_asr_slot():
@@ -363,34 +421,39 @@ async def _process_meeting(meeting_id: str) -> None:
                                 lambda message: progress.set(86, message, status="transcribing", force=True),
                                 prepared=audio_path if use_wav else None,
                             )
+            step = "context_apply"
             with stage_timer("context_apply"):
                 voiced = await run_sync(context.apply, voiced)
-            transcript = (render_transcript(voiced) if voiced.get("segments") else voiced.get("text") or "").strip()
-            if not transcript:
-                raise RuntimeError("Транскрипт пустой — в записи нет распознанной речи")
+            step = "transcript_validate"
+            with stage_timer("transcript_validate"):
+                transcript = (render_transcript(voiced) if voiced.get("segments") else voiced.get("text") or "").strip()
+                if not transcript:
+                    raise EmptyTranscript("Транскрипт пустой — в записи нет распознанной речи")
             # Cancellation can arrive while ASR/diarization runs in a thread.
             # Never publish a completed transcript after its owner stopped the job.
             if control.is_stopped(meeting_id):
                 raise control.ProcessingStopped()
 
-            await run_sync(store.update_meeting,
-                meeting_id,
-                transcript=transcript,
-                transcript_segments={
-                    "speakers": voiced.get("speakers") or [],
-                    "segments": voiced.get("segments") or [],
-                    "note": voiced.get("note"),
-                    "corporate_context": voiced.get("corporate_context"),
-                },
-                language=payload.get("language"),
-                status="review",
-                status_message="Расшифровка готова. Разметьте спикеров или соберите протокол.",
-                progress=100,
-                error=None,
-            )
+            step = "transcript_save"
+            with stage_timer("transcript_save"):
+                await run_sync(store.update_meeting,
+                    meeting_id,
+                    transcript=transcript,
+                    transcript_segments={
+                        "speakers": voiced.get("speakers") or [],
+                        "segments": voiced.get("segments") or [],
+                        "note": voiced.get("note"),
+                        "corporate_context": voiced.get("corporate_context"),
+                    },
+                    language=payload.get("language"),
+                    status="review",
+                    status_message="Расшифровка готова. Разметьте спикеров или соберите протокол.",
+                    progress=100,
+                    error=None,
+                )
             log.info("шаг: проверка спикеров")
             return
-        step = "проверка имён"
+        step = "name_review"
         document = {
             "speakers": meeting.get("speakers") or [],
             "segments": meeting.get("segments") or [],
@@ -408,8 +471,10 @@ async def _process_meeting(meeting_id: str) -> None:
             if control.is_stopped(meeting_id):
                 raise control.ProcessingStopped()
             transcript = render_transcript(document)
-            await run_sync(store.update_meeting, meeting_id, transcript=transcript, transcript_segments=document)
-        step = "протокол"
+            step = "transcript_save"
+            with stage_timer("transcript_save"):
+                await run_sync(store.update_meeting, meeting_id, transcript=transcript, transcript_segments=document)
+        step = "protocol"
         prefix = f"{config.chat_label()} пишет протокол"
         await run_sync(progress.set, 88, f"{prefix} · 0:00", status="analyzing", force=True)
         log.info("шаг: протокол model=%s", config.get_chat_model())
@@ -419,7 +484,7 @@ async def _process_meeting(meeting_id: str) -> None:
         terms = await run_sync(context.select, protocol_input + "\n" + calendar_hint)
         document["corporate_context"] = {"revision": context.revision, "entries": terms}
         await run_sync(store.update_meeting, meeting_id, transcript_segments=document)
-        with stage_timer("protocol"):
+        with protocol_checkpoint.meeting_scope(meeting_id), stage_timer("protocol"):
             result = await _analyze_with_heartbeat(client, protocol_input, meeting["title"], progress, prefix, roles,
                                                    **({"corporate_terms": terms} if terms else {}),
                                                    **({"meeting_context": calendar_context} if calendar_context else {}))
@@ -429,6 +494,7 @@ async def _process_meeting(meeting_id: str) -> None:
             raise control.ProcessingStopped()
         title = meeting["title"] if calendar_context else (result.get("title") or meeting["title"]).strip() or meeting["title"]
         result["title"] = title
+        step = "result_save"
         with stage_timer("result_save"):
             await run_sync(complete_protocol,
                 {**meeting, "speakers": document["speakers"]},
@@ -445,6 +511,7 @@ async def _process_meeting(meeting_id: str) -> None:
         if control.is_stopped(meeting_id):
             await run_sync(control.finish, meeting_id)
             return
+        _note_failure(step, _failure_code(exc, step))
         log.exception("Встреча остановилась на шаге «%s»", step)
         await run_sync(store.finish_processing_error,
             meeting_id,
@@ -534,6 +601,12 @@ async def _transcribe_parts(recognize, audio_path: Path, meeting_id: str, progre
 
 
 def public_error(exc: BaseException) -> str:
+    if isinstance(exc, (ProtocolOutputLimit, ProtocolContextLimit)):
+        return str(exc)
+    if isinstance(exc, EmptyTranscript):
+        return "В записи нет распознанной речи"
+    if isinstance(exc, sqlite3.Error):
+        return "Не удалось сохранить или прочитать данные встречи. Повторите обработку."
     if isinstance(exc, (AudioError, remote_asr.AsrServiceError)):
         return str(exc) or "Не удалось обработать аудио"
     text = str(exc)

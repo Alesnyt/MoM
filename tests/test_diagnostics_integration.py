@@ -254,3 +254,46 @@ def test_final_diagnostic_read_failure_does_not_turn_review_into_error(installat
     assert original(meeting_id)["status"] == "review"
     assert not diagnostics._active
     assert diagnostics.export_report()["runs"][0]["status"] == "unknown"
+
+
+@pytest.mark.parametrize("case", ["empty", "storage"])
+def test_audio_terminal_failure_identifies_validation_or_save(installation, monkeypatch, case):
+    import sqlite3
+
+    meeting_id = create_meeting(installation)
+    (config.UPLOAD_DIR / f"{meeting_id}.webm").write_bytes(b"private media")
+    monkeypatch.setattr(config, "is_local_asr", lambda model=None: True)
+    monkeypatch.setattr(config, "is_gigaam_asr", lambda model=None: False)
+    monkeypatch.setattr(pipeline, "diarization_available", lambda: False)
+    monkeypatch.setattr(pipeline, "make_client", lambda key: SimpleNamespace(close=AsyncMock()))
+
+    def extract(src, dst):
+        dst.write_bytes(b"fake WAV")
+        return 101.0
+
+    async def transcribe(*args, **kwargs):
+        return {"language": "ru", "text": "", "segments": []}
+
+    monkeypatch.setattr(pipeline, "extract_wav", extract)
+    monkeypatch.setattr(pipeline, "transcribe_file", transcribe)
+    monkeypatch.setattr(pipeline, "apply_diarization", lambda *args, **kwargs: {
+        "text": "" if case == "empty" else "Private text", "segments": [], "speakers": [],
+    })
+    if case == "storage":
+        original = store.update_meeting
+
+        def update(meeting_id, **fields):
+            if fields.get("status") == "review":
+                raise sqlite3.OperationalError("private database error")
+            return original(meeting_id, **fields)
+
+        monkeypatch.setattr(store, "update_meeting", update)
+
+    asyncio.run(pipeline.process_meeting(meeting_id))
+    assert store.get_meeting(meeting_id)["status"] == "error"
+    report = diagnostics.export_report()
+    run = report["runs"][0]
+    assert run["status"] == "error"
+    assert run["error_stage"] == ("transcript_validate" if case == "empty" else "transcript_save")
+    assert run["error_code"] == ("empty_transcript" if case == "empty" else "storage_error")
+    assert "private database error" not in json.dumps(report)

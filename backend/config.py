@@ -126,6 +126,8 @@ MAX_UPLOAD_BYTES = max(8 * 1024 * 1024, _int_env("MAX_UPLOAD_MB", 2048) * 1024 *
 MIN_FREE_BYTES = max(0, _int_env("MIN_FREE_MB", 2048)) * 1024 * 1024
 VERIFY_TIMEOUT_SECONDS = max(5, _int_env("VERIFY_TIMEOUT_SECONDS", 25))
 PROTOCOL_CONTEXT_TOKENS = max(4096, _int_env("PROTOCOL_CONTEXT_TOKENS", 98_304))
+# Provider-specific maximum completion length; preserve the previous default.
+PROTOCOL_OUTPUT_TOKENS = max(256, _int_env("PROTOCOL_OUTPUT_TOKENS", 8192))
 PROTOCOL_TOKENIZER_PATH = os.getenv("PROTOCOL_TOKENIZER_PATH", "").strip()
 MAX_JOBS_LIMIT = 8
 MAX_JOBS = max(1, min(MAX_JOBS_LIMIT, _int_env("MAX_JOBS", 1)))
