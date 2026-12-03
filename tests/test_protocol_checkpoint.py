@@ -6,6 +6,7 @@ import pytest
 
 from backend import analyze, config, prompts, protocol_checkpoint, store
 from backend.mail import complete_protocol
+from tests.protocol_quality_fixtures import is_review, quality_response
 
 
 @pytest.fixture
@@ -29,7 +30,7 @@ def meeting(tmp_path, monkeypatch):
 
 def response(data, finish="stop"):
     return SimpleNamespace(choices=[SimpleNamespace(finish_reason=finish,
-        message=SimpleNamespace(content=json.dumps(data)))])
+        message=SimpleNamespace(content=json.dumps({"revision_events": [], **data})))])
 
 
 def run(meeting, create, text):
@@ -69,7 +70,9 @@ def test_retry_after_split_reuses_validated_parts_and_split_decision(meeting):
     async def retry(**kwargs):
         body = kwargs["messages"][1]["content"]
         requests.append(body)
-        if analyze._MERGE_INSTRUCTIONS in body:
+        if is_review(body):
+            if "Верни только поля сверки" in body or "verified_supersessions" in body:
+                return response(quality_response(body))
             return response({"summary": "bad"}, "length")
         assert first not in body and second not in body
         return response({"action_items": [{"task": "Second", "source_turns": [2]}]})
@@ -78,7 +81,7 @@ def test_retry_after_split_reuses_validated_parts_and_split_decision(meeting):
     assert result["decisions"] == ["First"]
     assert result["action_items"][0]["source_turns"] == [2]
     assert requests
-    # Simulate a final-save failure: even the local merge decision is reusable.
+    # Simulate a final-save failure: validated global review is reusable too.
     requests.clear()
     assert run(meeting, retry, first + second) == result
     assert not requests

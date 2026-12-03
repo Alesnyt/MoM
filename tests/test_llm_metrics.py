@@ -126,9 +126,16 @@ def test_protocol_parts_and_merge_are_identified_without_changing_chunking(obser
     monkeypatch.setattr(config, "PROTOCOL_TOKENIZER_PATH", "")
     monkeypatch.setattr(prompts, "snapshot", lambda: {"protocol_prompt": "Return JSON"})
     text = "\n".join(f"[реплика {i}] " + "Я" * 1600 for i in (1, 2))
-    client = client_for(AsyncMock(return_value=response()))
+    from tests.protocol_quality_fixtures import is_review, quality_response
+
+    async def create(**kwargs):
+        body = kwargs["messages"][1]["content"]
+        result = quality_response(body) if is_review(body) else {"summary": "Done", "revision_events": []}
+        return response(content=json.dumps(result))
+
+    client = client_for(create)
     asyncio.run(analyze.analyze_long_transcript(client, text, None))
-    assert [phase for phase, _ in observations] == ["protocol_part", "protocol_part", "protocol_merge"]
+    assert [phase for phase, _ in observations] == ["protocol_part", "protocol_part", "protocol_review"]
     assert llm_metrics._scope.get() == ("protocol", "none")
 
 

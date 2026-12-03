@@ -30,7 +30,8 @@ REVIEW_SYSTEM = (
     "Не добавляй непроверенные решения и поручения. Если не хватает доказательств, есть неразрешимое "
     "противоречие или действующий новый пункт отсутствует в кандидатах, верни status needs_review. "
     "В итоговом саммари и повестке отличай обсуждение от утверждения, учитывай отмены и замены. "
-    "Не повторяй весь список решений/поручений в саммари. Пиши на языке встречи. Верни только JSON."
+    "Не повторяй весь список решений/поручений в саммари. Пиши на языке встречи. "
+    "Для внутренней сверки используй схему из текущего запроса вместо обычной схемы протокола. Верни только JSON."
 )
 REVIEW_SCHEMA = (
     'Обязательные поля: {"status":"complete"|"needs_review","reviewed_count":число всех проверенных кандидатов,'
@@ -209,7 +210,9 @@ def _json(value: Any) -> str:
 
 
 def _chronology(parts: list[dict]) -> list[dict]:
-    return [{"part": index, "summary": part.get("summary", ""),
+    return [{"part": index, "title": part.get("title"), "language": part.get("language"),
+             "participants": part.get("participants", []), "date_hint": part.get("date_hint"),
+             "summary": part.get("summary", ""),
              "key_points": part.get("key_points", []), "agenda": part.get("mom", {}).get("agenda", []),
              "next_meeting": part.get("mom", {}).get("next_meeting"),
              "revision_events": part.get("revision_events", [])}
@@ -217,15 +220,16 @@ def _chronology(parts: list[dict]) -> list[dict]:
 
 
 def _payload(ledger: list[dict], parts: list[dict], transcript: str, *, compact: bool,
-             instructions: str, count, context: int, output: int, removed: list[dict] | None = None) -> str:
-    data = {"candidates": ledger, "chronology": _chronology(parts),
+             instructions: str, count, context: int, output: int, system: str, roster: str,
+             removed: list[dict] | None = None) -> str:
+    data = {"candidates": ledger, "chronology": _chronology(parts), "reference_context": roster,
             "source_scope": "full_transcript", "source": transcript}
     if removed is not None:
         data["verified_supersessions"] = removed
     def render():
         return REVIEW_MARKER + "\n" + instructions + "\nДАННЫЕ JSON:\n" + _json(data)
     def fits(message):
-        return count(REVIEW_SYSTEM) + count(message) + output + 256 <= context
+        return count(system) + count(message) + output + 256 <= context
     if not compact:
         full = render()
         if fits(full):
@@ -241,7 +245,7 @@ def _payload(ledger: list[dict], parts: list[dict], transcript: str, *, compact:
     priority = dict.fromkeys(
         [event["turn"] for part in parts for event in part.get("revision_events", []) if event.get("turn") is not None]
         + [turn for item in ledger for turn in item["turns"]])
-    remaining = context - output - 256 - count(REVIEW_SYSTEM) - count(base)
+    remaining = context - output - 256 - count(system) - count(base)
     for turn in priority:
         if turn not in turn_text:
             continue
@@ -260,9 +264,9 @@ def _payload(ledger: list[dict], parts: list[dict], transcript: str, *, compact:
     return message
 
 
-async def _request(client, prompt: str, output: int, *, chat_kwargs: dict, format_unsupported) -> dict:
+async def _request(client, prompt: str, output: int, *, system: str, chat_kwargs: dict, format_unsupported) -> dict:
     kwargs = {"model": config.get_chat_model(), "temperature": 0, "max_tokens": output,
-              "messages": [{"role": "system", "content": REVIEW_SYSTEM}, {"role": "user", "content": prompt}],
+              "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
               **chat_kwargs}
     try:
         reply = await llm_metrics.completion(client, phase="protocol_review", response_format={"type": "json_object"}, **kwargs)
@@ -308,16 +312,22 @@ def _narrative(data: dict) -> dict:
 
 
 async def reconcile(client, transcript: str, parts: list[dict], combined: dict, cache, count,
-                    *, chat_kwargs: dict, format_unsupported) -> dict:
+                    *, chat_kwargs: dict, format_unsupported, system_prompt: str, roster: str) -> dict:
     ledger = candidate_ledger(combined)
     limits = config.get_protocol_limits()
+    system = system_prompt + "\n\n" + REVIEW_SYSTEM
 
     async def ask(instructions: str, validate, *, removed=None):
         for compact in (False, True):
             message = _payload(ledger, parts, transcript, compact=compact, instructions=instructions,
-                               count=count, context=limits.context_tokens, output=limits.output_tokens, removed=removed)
-            cache_key = _json([REVIEW_SYSTEM, message, limits.output_tokens])
+                               count=count, context=limits.context_tokens, output=limits.output_tokens,
+                               system=system, roster=roster, removed=removed)
+            cache_key = _json([system, message, limits.output_tokens])
             saved = await cache.get("protocol_review", cache_key)
+            if saved and saved.get("state") == "output_split":
+                if compact or '"source_scope":"chronological_parts_and_selected_original_turns"' in message:
+                    raise _ReviewLimit()
+                continue
             if saved and saved.get("state") == "result":
                 try:
                     result = validate(saved["result"])
@@ -327,8 +337,9 @@ async def reconcile(client, transcript: str, parts: list[dict], combined: dict, 
                     pass
             try:
                 data = await _request(client, message, limits.output_tokens,
-                                      chat_kwargs=chat_kwargs, format_unsupported=format_unsupported)
+                                      system=system, chat_kwargs=chat_kwargs, format_unsupported=format_unsupported)
             except _ReviewLimit:
+                await cache.put("protocol_review", cache_key, {"state": "output_split"})
                 if compact or '"source_scope":"chronological_parts_and_selected_original_turns"' in message:
                     raise
                 continue

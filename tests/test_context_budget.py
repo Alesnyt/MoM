@@ -5,12 +5,13 @@ from types import SimpleNamespace
 import pytest
 from openai import BadRequestError
 
-from backend import analyze, config, context_budget, prompts
+from backend import analyze, config, context_budget, prompts, protocol_quality
+from tests.protocol_quality_fixtures import is_review, quality_response
 
 
 def response(data, finish_reason='stop'):
     return SimpleNamespace(choices=[SimpleNamespace(finish_reason=finish_reason,
-        message=SimpleNamespace(content=json.dumps(data)))])
+        message=SimpleNamespace(content=json.dumps({"revision_events": [], **data})))])
 
 
 def client_for(create):
@@ -85,6 +86,8 @@ def test_provider_context_rejection_retries_only_failed_parts_and_retains_source
     async def create(**kwargs):
         nonlocal rejected_once
         body = kwargs['messages'][1]['content']
+        if is_review(body):
+            return response(quality_response(body))
         calls.append(body)
         if first in body:
             return response({'decisions': ['Запуск'], 'decision_sources': [{'decision': 'Запуск', 'turns': [1]}]})
@@ -110,13 +113,15 @@ def test_merge_context_rejection_preserves_all_intermediate_results(monkeypatch)
     async def create(**kwargs):
         body = kwargs['messages'][1]['content']
         calls.append(body)
-        if analyze._MERGE_INSTRUCTIONS in body:
+        if is_review(body):
+            if "Верни только поля сверки" in body or "verified_supersessions" in body:
+                return response(quality_response(body))
             raise rejected()
         turn = 1 if '[реплика 1]' in body else 2
         return response({'decisions': [f'Решение {turn}'], 'decision_sources': [{'decision': f'Решение {turn}', 'turns': [turn]}]})
     text = '\n'.join(f'[реплика {i}] ' + 'Я' * 1600 for i in (1, 2))
     result = asyncio.run(analyze.analyze_long_transcript(client_for(create), text, None))
-    assert len(calls) == 3
+    assert len(calls) >= 5
     assert result['decisions'] == ['Решение 1', 'Решение 2']
     assert [s['turns'] for s in result['decision_sources']] == [[1], [2]]
 
@@ -191,10 +196,11 @@ def test_output_limit_splits_only_failed_fragment_and_keeps_sources(monkeypatch)
 
     async def create(**kwargs):
         body = kwargs['messages'][1]['content']
-        calls.append(body)
-        if analyze._MERGE_INSTRUCTIONS in body:
-            # Even syntactically valid but truncated JSON must never be used.
+        if is_review(body):
+            if "Верни только поля сверки" in body or "verified_supersessions" in body:
+                return response(quality_response(body))
             return response({'summary': 'TRUNCATED'}, 'length')
+        calls.append(body)
         if first in body:
             return response({'decisions': ['Запуск'], 'decision_sources': [{'decision': 'Запуск', 'turns': [1]}]})
         if second in body:
@@ -250,7 +256,11 @@ def test_incident_scale_long_transcript_recovers_at_part_and_merge(monkeypatch):
         body = kwargs['messages'][1]['content']
         calls.append(body)
         assert kwargs['max_tokens'] == 8192
-        if analyze._MERGE_INSTRUCTIONS in body or len(body) > 50000:
+        if is_review(body):
+            if "Верни только поля сверки" in body or "verified_supersessions" in body:
+                return response(quality_response(body))
+            return response({'summary': 'TRUNCATED'}, 'length')
+        if len(body) > 50000:
             return response({'summary': 'TRUNCATED'}, 'length')
         ids = [int(n) for n in re.findall(r'\[реплика (\d+)\]', body)]
         return response({'action_items': [

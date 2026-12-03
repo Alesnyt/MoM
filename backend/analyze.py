@@ -654,8 +654,13 @@ async def analyze_long_transcript(
         transcript, title_hint, system_prompt, roster, budget, context_budget.output_tokens(),
     )
 
-    async def ask(phase: str, prompt: str, retry_reason: str = "none") -> dict:
+    async def ask(phase: str, prompt: str, retry_reason: str = "none", *, core: str = "") -> dict:
         partial = phase == "protocol_part"
+
+        def validate(result: dict) -> dict:
+            if partial:
+                result["revision_events"] = protocol_quality.validate_revision_events(result["revision_events"], core)
+            return result
         saved = await cache.get(phase, prompt)
         if saved:
             state = saved.get("state")
@@ -671,8 +676,8 @@ async def analyze_long_transcript(
                 try:
                     with stage_timer("protocol_checkpoint_hit"):
                         model = PartialProtocolResult if partial else ProtocolResult
-                        return model.model_validate(saved.get("result")).model_dump()
-                except ValidationError:
+                        return validate(model.model_validate(saved.get("result")).model_dump())
+                except (ValidationError, protocol_quality.ProtocolQualityError):
                     log.warning("Промежуточный протокол не прошёл проверку структуры")
         try:
             with llm_metrics.request_scope(phase, retry_reason):
@@ -682,6 +687,7 @@ async def analyze_long_transcript(
             if context_budget.context_rejected(exc):
                 raise ProtocolContextLimit() from exc
             raise
+        result = validate(result)
         await cache.put(phase, prompt, {"state": "result", "result": result})
         return result
 
@@ -712,7 +718,7 @@ async def analyze_long_transcript(
                   + (_SOURCE_INSTRUCTIONS if visible_sources else "") + neighbours + chunk)
         phase = "protocol_part" if partial else "protocol"
         try:
-            summary = await ask(phase, prompt, retry_reason)
+            summary = await ask(phase, prompt, retry_reason, core=chunk)
         except (ProtocolContextLimit, ProtocolOutputLimit) as exc:
             output_limited = isinstance(exc, ProtocolOutputLimit)
             # Retry only the failed fragment. An output limit is different from
@@ -736,8 +742,6 @@ async def analyze_long_transcript(
                     pass
             log.info("Лимит модели (%s): делю фрагмент на %s частей", reason, len(smaller))
             continue
-        if partial:
-            summary["revision_events"] = protocol_quality.validate_revision_events(summary["revision_events"], chunk)
         parts.append(_with_sources(summary, visible_sources))
         previous = chunk
 
@@ -753,5 +757,6 @@ async def analyze_long_transcript(
         result = await protocol_quality.reconcile(
             client, transcript, parts, combined, cache, count,
             chat_kwargs=_chat_kwargs(), format_unsupported=json_format_unsupported,
+            system_prompt=system_prompt, roster=roster,
         )
         return _with_sources(ProtocolResult.model_validate(result).model_dump(), allowed)
