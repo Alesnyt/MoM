@@ -125,6 +125,16 @@ def forget_last_call() -> None:
     _last.set(None)
 
 
+def _trace() -> dict:
+    try:
+        from . import diagnostics
+
+        ref = diagnostics.current_trace_ref()
+        return {"trace_ref": ref} if ref else {}
+    except Exception:
+        return {}
+
+
 def _log(kind: str, data: dict, *, warning: bool = False) -> None:
     try:
         # The same allowlist is applied again when persisting/exporting. Never
@@ -140,7 +150,7 @@ def event(kind: str, *, phase: str | None = None, link: bool = False, **values: 
     try:
         current = _last.get() if link else None
         record = llm_schema.clean({
-            **(_details.get() or {}),
+            **_trace(), **(_details.get() or {}),
             **({"call_seq": current["call_seq"]} if current is not None else {}),
             **values, "event": kind,
             "phase": phase or (current["phase"] if current is not None else _scope.get()[0]),
@@ -246,7 +256,7 @@ async def completion(client: Any, *, phase: str | None = None,
     token = _attempts.set(observed)
     current_phase, current_retry = _scope.get()
     current_phase = phase or current_phase
-    call = {"call_seq": next(_sequence), "phase": current_phase,
+    call = {**_trace(), "call_seq": next(_sequence), "phase": current_phase,
             "retry_reason": retry_reason or current_retry, **(_details.get() or {})}
     _last.set(call)
     count, method = _counter()

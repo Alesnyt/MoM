@@ -43,11 +43,12 @@ FAILURE_REASONS = frozenset({
     "generation_truncated", "payload_too_large", "model_unavailable", "content_filter",
     "explicit_refusal", "unsupported_json_format", "unsupported_parameter",
     "empty_choices", "empty_content", "unexpected_finish", "provider_error",
+    "local_input_budget_exceeded", "local_review_budget_exceeded",
 })
 LIMIT_SIDES = frozenset({"none", "input", "output", "context_total", "request_bytes", "unknown"})
 EVIDENCE = frozenset({"none", "provider_code", "provider_message", "provider_counts", "finish_reason",
-                      "response_field", "http_status", "exception_type", "unknown"})
-ORIGINS = frozenset({"none", "provider_http", "provider_response", "sdk", "unknown"})
+                      "response_field", "http_status", "exception_type", "local_estimate", "unknown"})
+ORIGINS = frozenset({"none", "provider_http", "provider_response", "sdk", "local_preflight", "application_validation", "unknown"})
 PARAMS = frozenset({"none", "input", "output", "context", "response_format", "model", "other"})
 COUNT_SOURCES = frozenset({"none", "structured", "message", "mixed"})
 TOKEN_FIELDS = {

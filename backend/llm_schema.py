@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 from .llm_failure import (
@@ -79,4 +80,7 @@ def clean(data: Any) -> dict:
             if default not in choices:
                 default = "none" if "none" in choices else next(iter(sorted(choices)))
             result[key] = value if isinstance(value, str) and value in choices else default
+    trace = data.get("trace_ref")
+    if isinstance(trace, str) and re.fullmatch(r"[0-9a-f]{16}", trace):
+        result["trace_ref"] = trace
     return result
