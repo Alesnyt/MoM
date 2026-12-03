@@ -85,8 +85,8 @@ export function SettingsPanel({
   useEffect(() => {
     setContextTokens(limits?.context_override?.toString() ?? "");
     setOutputTokens(limits?.output_override?.toString() ?? "");
-    setLimitsNote("");
   }, [limits?.profile_id, limits?.context_override, limits?.output_override]);
+  useEffect(() => setLimitsNote(""), [limits?.profile_id]);
 
   useEffect(() => {
     if (health?.openai.chat_model) setChatModel(health.openai.chat_model);

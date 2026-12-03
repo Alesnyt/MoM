@@ -161,3 +161,39 @@ test('chooses the single speech model, tests the draft and saves separate creden
     ['/api/settings/asr', { engine: 'remote-api', ...speech }],
   ]);
 });
+
+
+test('optional protocol limits persist for saved model, keep draft on refresh and reset for another model', async () => {
+  const first = { profile_id: 'a'.repeat(64), model: 'openai/gpt-5', context_override: null, output_override: null,
+    context_tokens: 98304, output_tokens: 8192, default_context_tokens: 98304, default_output_tokens: 8192,
+    tokenizer_configured: false };
+  const requests = [];
+  const initial = { ...health, protocol_limits: first };
+  const props = { auth: { configured: true, authenticated: true }, health: initial, tab: 'llm',
+    onTab() {}, onAuth() {}, onHealth() {} };
+  globalThis.fetch = async (url, options) => {
+    if (url === '/api/settings/chat-models') return Response.json({ models: ['openai/gpt-5'] });
+    assert.equal(url, '/api/settings/protocol-limits');
+    requests.push(JSON.parse(options.body));
+    return Response.json(initial);
+  };
+  const view = render(React.createElement(AdminSection, props));
+  const context = view.getByLabelText('Контекстное окно, токенов');
+  const output = view.getByLabelText('Максимум выходных токенов');
+  assert.equal(context.value, '');
+  assert.equal(output.value, '');
+  fireEvent.change(context, { target: { value: '196608' } });
+  view.rerender(React.createElement(AdminSection, { ...props, health: { ...initial, protocol_limits: { ...first } } }));
+  assert.equal(context.value, '196608');
+  fireEvent.change(output, { target: { value: '32768' } });
+  fireEvent.click(view.getByRole('button', { name: 'Сохранить лимиты' }));
+  await waitFor(() => assert.deepEqual(requests[0], { profile_id: first.profile_id, context_tokens: 196608, output_tokens: 32768 }));
+  await waitFor(() => assert.equal(view.getByRole('button', { name: 'Сохранить лимиты' }).disabled, false));
+  const next = { ...first, profile_id: 'b'.repeat(64), model: 'another-model', context_override: 32768, output_override: null };
+  view.rerender(React.createElement(AdminSection, { ...props, health: { ...initial, protocol_limits: next } }));
+  assert.equal(context.value, '32768');
+  assert.equal(output.value, '');
+  fireEvent.click(view.getByRole('button', { name: 'Сбросить поля' }));
+  fireEvent.click(view.getByRole('button', { name: 'Сохранить лимиты' }));
+  await waitFor(() => assert.deepEqual(requests[1], { profile_id: next.profile_id, context_tokens: null, output_tokens: null }));
+});

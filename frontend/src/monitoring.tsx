@@ -25,6 +25,12 @@ const diagnosticStageLabels: Record<string, string> = {
   context_load: "Загрузка справочного контекста",
   context_apply: "Применение справочного контекста",
   result_save: "Сохранение результата",
+  protocol_full: "Протокол целиком",
+  protocol_split: "Протокол по частям",
+  protocol_review: "Глобальная сверка протокола",
+  protocol_review_output_split: "Раздельная сверка и саммари",
+  protocol_checkpoint_hit: "Восстановление готовой части",
+  protocol_output_split: "Дробление после лимита ответа",
 };
 const runPhaseLabels = { audio: "Расшифровка", protocol: "Протокол", upload: "Загрузка" };
 const runStatusLabels: Record<string, string> = {
