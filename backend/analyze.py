@@ -612,10 +612,12 @@ async def analyze_long_transcript(
             state = saved.get("state")
             if state == "output_split":
                 with stage_timer("protocol_checkpoint_hit"):
-                    raise ProtocolOutputLimit()
+                    pass
+                raise ProtocolOutputLimit()
             if state == "context_split":
                 with stage_timer("protocol_checkpoint_hit"):
-                    raise ProtocolContextLimit()
+                    pass
+                raise ProtocolContextLimit()
             if state == "result":
                 try:
                     with stage_timer("protocol_checkpoint_hit"):
@@ -669,6 +671,9 @@ async def analyze_long_transcript(
             reason = "output_split" if output_limited else "context_split"
             pending.extendleft((part, depth + 1, reason) for part in reversed(smaller))
             await cache.put(phase, prompt, {"state": reason})
+            if output_limited:
+                with stage_timer("protocol_output_split"):
+                    pass
             log.info("Лимит модели (%s): делю фрагмент на %s частей", reason, len(smaller))
             continue
         parts.append(_with_sources(summary, sources))

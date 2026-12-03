@@ -193,3 +193,16 @@ def test_make_client_installs_observers_and_closes_normally(monkeypatch):
         await client.close()
         assert client.is_closed()
     asyncio.run(scenario())
+
+
+def test_length_is_recorded_as_error_without_changing_provider_response(observations):
+    result = response(finish="length")
+    create = AsyncMock(return_value=result)
+    assert asyncio.run(llm_metrics.completion(client_for(create), max_tokens=8192,
+                                             retry_reason="output_split")) is result
+    data = observations[0][1]
+    assert data["finish_reason"] == "length"
+    assert data["error_kind"] == "output_limit"
+    assert data["outcome"] == "error"
+    assert data["retry_reason"] == "output_split"
+    assert data["max_tokens"] == 8192

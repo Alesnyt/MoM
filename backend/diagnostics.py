@@ -50,19 +50,28 @@ STAGES = frozenset({
     "audio_prepare", "local_slot_wait", "asr", "asr_cloud", "diarization",
     "name_review", "protocol", "result_save", "whisper_model_load", "gigaam_model_load",
     "diarization_model_load", "diarization_audio_load", "diarization_inference",
+    "transcript_validate", "transcript_save", "protocol_checkpoint_hit",
+    "protocol_output_split", "protocol_merge_local",
+})
+ERROR_STAGES = STAGES | {"setup", "worker", "unknown"}
+ERROR_CODES = frozenset({
+    "unknown", "missing_key", "missing_recording", "disk_space", "empty_transcript",
+    "output_limit", "context_limit", "invalid_json", "invalid_result", "invalid_data",
+    "storage_error", "audio_error", "io_error", "memory_error", "timeout",
+    "connection", "rate_limit", "auth", "server", "request", "other",
 })
 PHASES = frozenset({"audio", "protocol", "upload"})
 STATUSES = frozenset({"running", "review", "done", "error", "cancelled", "interrupted", "uploaded", "unknown"})
 LLM_PHASES = frozenset({"protocol", "protocol_part", "protocol_merge", "name_review"})
 LLM_NUMBERS = frozenset({
     "seconds", "input_chars", "input_messages", "prompt_tokens", "completion_tokens", "total_tokens",
-    "reasoning_tokens", "cached_tokens", "http_status", "sdk_attempts", "http_attempts", "ttft_seconds",
+    "reasoning_tokens", "cached_tokens", "http_status", "sdk_attempts", "http_attempts", "ttft_seconds", "max_tokens",
 })
 LLM_ENUMS = {
     "finish_reason": frozenset({"stop", "length", "tool_calls", "content_filter", "function_call", "other", "unknown"}),
     "outcome": frozenset({"ok", "error", "cancelled"}),
-    "retry_reason": frozenset({"none", "json_fallback", "context_split", "error_retry"}),
-    "error_kind": frozenset({"none", "timeout", "connection", "rate_limit", "auth", "server", "request", "cancelled", "other"}),
+    "retry_reason": frozenset({"none", "json_fallback", "context_split", "output_split", "error_retry"}),
+    "error_kind": frozenset({"none", "timeout", "connection", "rate_limit", "auth", "server", "request", "cancelled", "output_limit", "other"}),
 }
 LLM_ENUM_DEFAULTS = {"finish_reason": "unknown", "outcome": "error", "retry_reason": "none", "error_kind": "other"}
 RESOURCE_NUMBERS = frozenset({
@@ -77,7 +86,7 @@ ENV_NUMBERS = frozenset({
 })
 SETTING_NUMBERS = frozenset({
     "max_jobs", "torch_cpu_threads_configured", "whisper_cpu_threads_configured",
-    "asr_idle_unload_seconds", "diarize_preload_max_bytes", "diarize_max_speakers", "protocol_context_tokens",
+    "asr_idle_unload_seconds", "diarize_preload_max_bytes", "diarize_max_speakers", "protocol_context_tokens", "protocol_output_tokens",
 })
 _current: ContextVar[Run | None] = ContextVar("mom_diagnostic_run", default=None)
 _active: dict[str, Run] = {}
@@ -320,6 +329,7 @@ def _settings() -> dict:
         "diarize_max_speakers": config.DIARIZE_MAX_SPEAKERS,
         "diarize_cache_model": bool(config.DIARIZE_CACHE_MODEL),
         "protocol_context_tokens": config.PROTOCOL_CONTEXT_TOKENS,
+        "protocol_output_tokens": min(config.PROTOCOL_OUTPUT_TOKENS, config.PROTOCOL_CONTEXT_TOKENS // 4),
         "exact_tokenizer": bool(config.PROTOCOL_TOKENIZER_PATH),
     }
     return result
@@ -404,6 +414,7 @@ def begin_run(meeting_id: str, phase: str, *, queue_wait_seconds: float | None =
             "size_bytes": None, "settings": {}, "environment": {}, "stages": {},
             "events": [], "llm": [], "resources": [], "resource_sample_count": 0,
             "peak_process_rss_bytes": None, "peak_process_cpu_percent": None,
+            "first_process_rss_bytes": None, "last_process_rss_bytes": None,
             "min_host_available_memory_bytes": None,
             "dropped": {"events": 0, "llm": 0, "resources": 0}}
     try:
@@ -449,6 +460,25 @@ def record_stage(stage: str, seconds: float, outcome: str = "ok") -> None:
                                            "offset_seconds": round(max(0, time.monotonic() - run.clock), 6)})
             else:
                 run.data["dropped"]["events"] += 1
+    except Exception:
+        pass
+
+
+def record_failure(stage: str, code: str) -> None:
+    """Record only controlled categories; never an exception message or path."""
+    run = _current.get()
+    if run is None:
+        return
+    try:
+        with run.lock:
+            if run.finished or "error_code" in run.data:
+                return
+            safe_stage = _enum(stage, ERROR_STAGES)
+            if safe_stage == "worker":
+                safe_stage = next((event["stage"] for event in reversed(run.data["events"])
+                                   if event.get("outcome") == "interrupted"), safe_stage)
+            run.data["error_stage"] = safe_stage
+            run.data["error_code"] = _enum(code, ERROR_CODES)
     except Exception:
         pass
 
@@ -532,6 +562,11 @@ def sample_run(run: Run) -> None:
             run.previous = (now, cpu, host)
             values = _numbers(values, RESOURCE_NUMBERS)
             run.data["resource_sample_count"] += 1
+            rss = values.get("process_rss_bytes")
+            if rss is not None:
+                if run.data.get("first_process_rss_bytes") is None:
+                    run.data["first_process_rss_bytes"] = rss
+                run.data["last_process_rss_bytes"] = rss
             for field_name, source in (("peak_process_rss_bytes", "process_rss_bytes"), ("peak_process_cpu_percent", "process_cpu_percent")):
                 value = values.get(source)
                 if value is not None:
@@ -621,10 +656,14 @@ def _safe_environment(raw: Any) -> dict:
 def _safe_data(raw: dict) -> dict:
     """Apply the allowlist again when reading: even injected DB text cannot leak."""
     result = _numbers(raw, frozenset({"elapsed_seconds", "audio_seconds", "queue_wait_seconds", "size_bytes", "resource_sample_count",
-                                    "peak_process_rss_bytes", "peak_process_cpu_percent", "min_host_available_memory_bytes"}))
+                                    "peak_process_rss_bytes", "peak_process_cpu_percent", "min_host_available_memory_bytes",
+                                    "first_process_rss_bytes", "last_process_rss_bytes"}))
     result.update(phase=_enum(raw.get("phase"), PHASES, "audio"), status=_enum(raw.get("status"), STATUSES),
                   elapsed_is_partial=raw.get("elapsed_is_partial") is True,
                   settings=_safe_settings(raw.get("settings")), environment=_safe_environment(raw.get("environment")))
+    if "error_stage" in raw or "error_code" in raw:
+        result["error_stage"] = _enum(raw.get("error_stage"), ERROR_STAGES)
+        result["error_code"] = _enum(raw.get("error_code"), ERROR_CODES)
     version = raw.get("app_version")
     result["app_version"] = version if isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+", version) else "unknown"
     stages = raw.get("stages")
@@ -647,6 +686,8 @@ def _safe_data(raw: dict) -> dict:
     result["dropped"] = _numbers(raw.get("dropped"), frozenset({"events", "llm", "resources"}))
     audio = result.get("audio_seconds")
     asr = result["stages"].get("asr", {}).get("seconds")
+    if asr is None:
+        asr = result["stages"].get("asr_cloud", {}).get("seconds")
     ratio = _number(asr / audio) if audio and asr is not None else None
     result["asr_rtf"] = round(ratio, 6) if ratio is not None else None
     result["model_loads"] = {name: result["stages"].get(name, {}).get("count", 0)
@@ -712,7 +753,8 @@ def summary(days: int = 7) -> dict:
                 "phase": run["phase"], "status": status, "started_at": started_at,
                 "elapsed_seconds": run.get("elapsed_seconds"), "audio_seconds": run.get("audio_seconds"),
                 "asr_rtf": run.get("asr_rtf"), "llm_calls": len(run["llm"]) + (run["dropped"].get("llm") or 0),
-                "peak_rss_bytes": run.get("peak_process_rss_bytes")})
+                "peak_rss_bytes": run.get("peak_process_rss_bytes"),
+                "error_stage": run.get("error_stage"), "error_code": run.get("error_code")})
     for stage, samples in values.items():
         samples.sort()
         result["stages"][stage] = {"samples": len(samples), "median_seconds": round(median(samples), 3),
@@ -742,7 +784,9 @@ def export_report(days: int = 7) -> dict:
                   "stage_aggregates": "sum_of_calls_within_run; includes_interrupted_calls",
                   "model_refs": "opaque_hash_of_configured_model; no_paths_or_endpoint_addresses",
                   "asr_rtf": "ASR_seconds_including_model_load_divided_by_full_audio_seconds",
-                  "resource_timeline": "decimated_when_bounded; peaks_include_all_samples",
+                  "resource_timeline": "decimated_when_bounded; peaks_include_all_samples; first_and_last_rss_are_sampled",
+                  "llm_outcome": "length_is_an_output_limit_error_even_with_http_200; run_may_recover",
+                  "run_error": "allowlisted_stage_and_code_only; absent_on_legacy_runs",
               }}
     if not available:
         report["error"] = "storage_unavailable"
