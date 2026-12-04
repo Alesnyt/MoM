@@ -541,7 +541,11 @@ function ProtocolActions({ result }: { result: MeetingResult }) {
   );
 }
 
-function Minutes({ meeting, result, contentRef }: { meeting: Meeting; result: MeetingResult; contentRef: React.Ref<HTMLElement> }) {
+export function Minutes({ meeting, result, contentRef }: {
+  meeting: Pick<Meeting, "title" | "duration_seconds">;
+  result: MeetingResult;
+  contentRef?: React.Ref<HTMLElement>;
+}) {
   return (
     <article className="paper" ref={contentRef}>
       <header>

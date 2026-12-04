@@ -1,4 +1,4 @@
-import type { AuditEvent, AuthStatus, DiagnosticsPeriod, DiagnosticsSummary, Health, Meeting, MonitoringSnapshot, PlatformUser, UserSession } from "./types";
+import type { AuditEvent, AuthStatus, DiagnosticsPeriod, DiagnosticsSummary, Health, Meeting, MonitoringSnapshot, PlatformUser, SummaryQualityList, SummaryQualitySnapshot, UserSession } from "./types";
 
 import { apiRequest } from "./http";
 export { ApiError, parseError } from "./http";
@@ -228,6 +228,20 @@ export async function getSettings(): Promise<Health> {
 
 export async function getMonitoring(signal: AbortSignal): Promise<MonitoringSnapshot> {
   const response = await apiRequest("/api/admin/monitoring", { credentials: "include", signal });
+  return response.json();
+}
+
+export async function getSummaryQuality(signal: AbortSignal): Promise<SummaryQualityList> {
+  const response = await apiRequest("/api/admin/summary-quality", {
+    credentials: "include", cache: "no-store", signal,
+  });
+  return response.json();
+}
+
+export async function getSummaryQualitySnapshot(id: number, signal: AbortSignal): Promise<SummaryQualitySnapshot> {
+  const response = await apiRequest(`/api/admin/summary-quality/${id}`, {
+    credentials: "include", cache: "no-store", signal,
+  });
   return response.json();
 }
 

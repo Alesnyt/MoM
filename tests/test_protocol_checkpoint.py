@@ -21,7 +21,7 @@ def meeting(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "PROTOCOL_CONTEXT_TOKENS", 4096)
     monkeypatch.setattr(config, "PROTOCOL_OUTPUT_TOKENS", 8192)
     monkeypatch.setattr(config, "PROTOCOL_TOKENIZER_PATH", "")
-    monkeypatch.setattr(prompts, "snapshot", lambda: {"protocol_prompt": "Return JSON"})
+    monkeypatch.setattr(prompts, "snapshot", lambda: {"version": 0, "protocol_prompt": "Return JSON"})
     store.init_db()
     user = store.create_user("checkpoint@example.test", "unused")
     store.create_meeting("checkpoint", "Test", "test.wav", user["id"])

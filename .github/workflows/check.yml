@@ -106,6 +106,7 @@ jobs:
           assert diagnostics["available"] and diagnostics["runs"] == 0, diagnostics
           report = call("GET", "/api/admin/diagnostics/export?days=7")
           assert report["available"] and report["exported_runs"] == 0, report
+          assert call("GET", "/api/admin/summary-quality") == {"limit": 30, "items": []}
           user = call("POST", "/api/admin/users", {
               "email": "smoke@example.com",
               "archive_limit": 5,
@@ -138,15 +139,24 @@ jobs:
           assert saved["transcript"] == meeting["transcript"]
           assert call("DELETE", "/api/meetings/" + meeting["id"])["ok"]
           PY
-          # Performance history is in the existing data volume; a crash trace
-          # must be recovered even when its original process has disappeared.
+          # Both histories live in the existing data volume. Keep a completed
+          # summary after source deletion, and recover an abandoned trace.
           docker exec -i mom-smoke python - <<'PY'
-          from backend import diagnostics
+          from backend import diagnostics, store
+          from backend.mail import complete_protocol
           run = diagnostics.begin_run("private-smoke-meeting", "audio", audio_seconds=60)
           with diagnostics.run_scope(run):
               diagnostics.record_stage("asr", 1.25)
           diagnostics.finish_run(run, status="review")
           diagnostics.begin_run("private-smoke-meeting", "protocol")
+          owner = store.list_users()[0]
+          meeting = store.create_text_meeting("summary-quality-smoke", "Quality smoke", "source.txt", owner["id"],
+              {"source_type": "text", "speakers": [], "segments": [
+                  {"speaker": "unknown", "text": "Private source transcript", "start": None, "end": None}]})
+          complete_protocol(meeting, result={"title": "Quality smoke", "language": "en", "participants": [],
+              "date_hint": None, "summary": "Saved generated summary", "key_points": [], "decisions": [],
+              "action_items": [], "mom": {"agenda": [], "next_meeting": None}})
+          store.delete_meeting(meeting["id"])
           PY
           # Recreate with the same data and original read-only bootstrap file.
           docker rm -f mom-smoke
@@ -182,6 +192,18 @@ jobs:
           with open("frontend/package.json", encoding="utf-8") as manifest:
               version = json.load(manifest)["version"]
           assert all(run["app_version"] == version for run in report["runs"]), report
+          with opener.open(root + "/api/admin/summary-quality", timeout=8) as response:
+              assert response.headers["Cache-Control"] == "no-store"
+              archive = json.load(response)
+          assert archive["limit"] == 30 and len(archive["items"]) == 1, archive
+          snapshot = archive["items"][0]
+          assert snapshot["app_version"] == version, snapshot
+          assert snapshot["source_type"] == "text", snapshot
+          with opener.open(root + f"/api/admin/summary-quality/{snapshot['id']}", timeout=8) as response:
+              assert response.headers["Cache-Control"] == "no-store"
+              raw = response.read().decode()
+              assert "Private source transcript" not in raw
+              assert json.loads(raw)["result"]["summary"] == "Saved generated summary"
           PY
           docker exec -i mom-smoke python - <<'PY'
           from backend import config

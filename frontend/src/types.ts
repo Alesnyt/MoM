@@ -10,7 +10,7 @@ export type MeetingStatus =
   | "error";
 
 export type Tab = "overview" | "actions" | "mom" | "transcript";
-export type AdminTab = "monitoring" | "prompts" | "context" | "llm" | "asr" | "queue" | "smtp" | "ldap" | "theme" | "users" | "audit" | "exchange";
+export type AdminTab = "monitoring" | "prompts" | "summary-quality" | "context" | "llm" | "asr" | "queue" | "smtp" | "ldap" | "theme" | "users" | "audit" | "exchange";
 
 export type AuditEvent = {
   id: number;
@@ -53,6 +53,23 @@ export type MeetingResult = {
     next_meeting: string | null;
   };
 };
+
+export type SummaryQualityItem = {
+  id: number;
+  created_at: string;
+  title: string;
+  source_type: "audio" | "text";
+  duration_seconds: number | null;
+  model: string;
+  app_version: string;
+  prompt_version: number;
+  context_tokens: number;
+  output_tokens: number;
+  summary_preview: string;
+};
+
+export type SummaryQualityList = { limit: 30; items: SummaryQualityItem[] };
+export type SummaryQualitySnapshot = SummaryQualityItem & { result: MeetingResult };
 
 export type Speaker = {
   id: string;

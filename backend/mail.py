@@ -217,9 +217,13 @@ def _legacy_draft_recipients(meeting: dict) -> list[str]:
     return recipients
 
 
-def complete_protocol(meeting: dict, **fields) -> None:
+def complete_protocol(meeting: dict, *, quality_metadata: dict | None = None, **fields) -> None:
+    from . import summary_quality
+
     meeting_id = meeting["id"]
     user_id = meeting.get("user_id")
+    if quality_metadata is None:
+        quality_metadata = summary_quality.capture_metadata(meeting)
     with store.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         # Recheck cancellation under the same lock that publishes the result.
@@ -229,6 +233,9 @@ def complete_protocol(meeting: dict, **fields) -> None:
             meeting_id, connection=conn, **fields, status="done", error=None, progress=100,
             status_message="Готово",
         )
+        # Keep the generated version before any later user edit. Capture and
+        # retention commit with publication, never after a failed/rolled-back run.
+        summary_quality.record_snapshot(conn, meeting_id, quality_metadata)
         # Publish and discard recovery state in the same transaction.
         conn.execute("DELETE FROM protocol_checkpoints WHERE meeting_id=?", (meeting_id,))
         conn.execute("DELETE FROM meeting_reprocessing_snapshot WHERE meeting_id=?", (meeting_id,))

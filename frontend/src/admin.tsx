@@ -11,11 +11,13 @@ import { AuditPanel } from "./admin-audit";
 import { SettingsPanel } from "./admin-settings";
 import { PromptsPanel } from "./admin-prompts";
 import { ExchangePanel } from "./admin-exchange";
+import { SummaryQualityPanel } from "./admin-summary-quality";
 
 export const ADMIN_TABS: { id: AdminTab; label: string }[] = [
   { id: "monitoring", label: "Мониторинг" },
   { id: "llm", label: "LLM" },
   { id: "prompts", label: "Промпты" },
+  { id: "summary-quality", label: "Качество саммари" },
   { id: "asr", label: "Расшифровка" },
   { id: "context", label: "Контекст" },
   { id: "queue", label: "Очередь" },
@@ -214,6 +216,8 @@ export function AdminSection({
         <ExchangePanel />
       ) : tab === "prompts" ? (
         <PromptsPanel />
+      ) : tab === "summary-quality" ? (
+        <SummaryQualityPanel />
       ) : tab === "audit" ? (
         <AuditPanel />
       ) : (
@@ -230,6 +234,7 @@ function adminHeading(tab: AdminTab): { title: string; lead: string } {
   if (tab === "context") return { title: "Корпоративный контекст", lead: "Корпоративные глоссарии и сотрудники AD для автоматического подбора подсказок к записям." };
   if (tab === "monitoring") return { title: "Мониторинг", lead: "Текущая обработка встреч и нагрузка на MoM." };
   if (tab === "prompts") return { title: "Промпты и проверка имён", lead: "Инструкции, которые получает LLM при обработке встреч." };
+  if (tab === "summary-quality") return { title: "Качество саммари", lead: "Сохранённые результаты генерации для проверки качества LLM." };
   if (tab === "llm") {
     return {
       title: "LLM и ключ",

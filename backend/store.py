@@ -202,6 +202,8 @@ def init_db() -> None:
             payload TEXT NOT NULL
         )""")
 
+        from .summary_quality import init_schema as init_summary_quality
+        init_summary_quality(conn)
         from .glossary import init_schema
         init_schema(conn)
         from .term_discovery import init_schema as init_discovery, regroup_existing

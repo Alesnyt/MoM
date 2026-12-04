@@ -1059,6 +1059,41 @@ select.title-input {
   border-bottom-color: var(--accent);
 }
 
+.summary-quality-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-bottom: 20px; }
+.summary-quality-toolbar .progress-hint { margin: 0; max-width: 760px; line-height: 1.55; }
+.summary-quality-controls { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.summary-quality-controls button { white-space: nowrap; }
+.summary-quality-layout { display: grid; grid-template-columns: minmax(230px, 280px) minmax(0, 1fr); gap: 22px; align-items: start; }
+.summary-quality-list { max-height: 75vh; overflow-y: auto; padding: 2px; }
+.summary-quality-list ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.summary-quality-item { width: 100%; display: grid; gap: 7px; text-align: left; background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 14px; overflow-wrap: anywhere; }
+.summary-quality-item:hover { background: var(--hover); }
+.summary-quality-item.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.summary-quality-item strong { font-size: 15px; line-height: 1.4; }
+.summary-quality-date, .summary-quality-model { color: var(--muted); font-size: 12px; line-height: 1.4; }
+.summary-quality-preview { color: var(--muted); font-size: 13px; line-height: 1.45; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.summary-quality-detail { min-width: 0; }
+.summary-quality-detail .paper { padding: 32px; overflow-wrap: anywhere; }
+.summary-quality-metadata { padding: 0 0 18px; overflow-wrap: anywhere; }
+.summary-quality-metadata .eyebrow { margin: 0 0 10px; }
+.summary-quality-metadata dl { display: flex; flex-wrap: wrap; gap: 10px 24px; margin: 0 0 10px; }
+.summary-quality-metadata dl > div { min-width: 0; }
+.summary-quality-metadata dt { color: var(--muted); font-size: 12px; margin-bottom: 3px; }
+.summary-quality-metadata dd { margin: 0; font-size: 14px; }
+.summary-quality-metadata details { color: var(--muted); font-size: 13px; }
+.summary-quality-metadata summary { cursor: pointer; }
+.summary-quality-metadata details p { margin: 8px 0 0; line-height: 1.5; }
+
+@media (max-width: 1150px) {
+  .summary-quality-toolbar { flex-direction: column; }
+  .summary-quality-layout { grid-template-columns: minmax(0, 1fr); }
+  .summary-quality-list { max-height: 22rem; }
+}
+@media (max-width: 600px) {
+  .summary-quality-controls { flex-wrap: wrap; }
+  .summary-quality-detail .paper { padding: 20px 16px; }
+}
+
 .status-pills {
   display: flex;
   flex-wrap: wrap;

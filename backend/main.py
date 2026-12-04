@@ -21,7 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
-from . import directory_search, protocol_editor, remote_asr, request_origin, processing_readiness
+from . import directory_search, protocol_editor, remote_asr, request_origin, processing_readiness, summary_quality
 from .request_limits import RequestLimitsMiddleware
 from pydantic import ValidationError
 from .api_schemas import (
@@ -609,6 +609,23 @@ def admin_diagnostics(response: Response, days: int = Query(7, ge=1, le=14),
                       _admin: dict = Depends(require_admin)) -> dict:
     response.headers["Cache-Control"] = "no-store"
     return diagnostics.summary(days)
+
+
+@app.get("/api/admin/summary-quality")
+def admin_summary_quality(response: Response, _admin: dict = Depends(require_admin)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    return {"limit": summary_quality.MAX_SNAPSHOTS, "items": summary_quality.list_snapshots()}
+
+
+@app.get("/api/admin/summary-quality/{snapshot_id}")
+def admin_summary_quality_detail(snapshot_id: int, response: Response,
+                                 _admin: dict = Depends(require_admin)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    snapshot = summary_quality.get_snapshot(snapshot_id)
+    if snapshot is None:
+        raise HTTPException(404, "Саммари не найдено: оно могло быть вытеснено новыми результатами.",
+                            headers={"Cache-Control": "no-store"})
+    return snapshot
 
 
 @app.get("/api/admin/diagnostics/export")
