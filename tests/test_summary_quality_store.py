@@ -156,7 +156,7 @@ def test_quality_document_uses_typed_allowlist_and_preview_is_bounded(archive):
     item = summary_quality.list_snapshots()[0]
     detail = summary_quality.get_snapshot(item["id"])
     assert set(item) == {"id", "created_at", "title", "source_type", "duration_seconds", "model", "app_version",
-                         "prompt_version", "context_tokens", "output_tokens", "summary_preview"}
+                         "prompt_version", "context_tokens", "output_tokens", "summary_preview", "recording"}
     assert "result" not in item and len(item["summary_preview"]) == 240 and "\n" not in item["summary_preview"]
     assert detail["result"]["summary"] == result["summary"]
     assert private not in json.dumps(detail)

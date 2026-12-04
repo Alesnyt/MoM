@@ -66,6 +66,11 @@ def cleanup_recording(meeting_id: str) -> bool:
             log.error("Очистка файлов отложена: встреча %s ещё существует", meeting_id)
             return False
         try:
+            from . import summary_quality
+
+            if not summary_quality.preserve_before_upload_cleanup(meeting_id):
+                store.retry_recording_cleanup(meeting_id, "Оригинал ожидает сохранения в архив качества")
+                return False
             purge_files(meeting_id)
         except OSError as exc:
             store.retry_recording_cleanup(meeting_id, str(exc))
@@ -82,6 +87,9 @@ def discard_upload(meeting_id: str) -> None:
 
 
 def cleanup_pending_recordings() -> None:
+    from . import summary_quality
+
+    summary_quality.recover_recordings()
     for meeting_id in store.pending_recording_cleanup():
         cleanup_recording(meeting_id)
 

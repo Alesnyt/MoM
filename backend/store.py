@@ -217,6 +217,9 @@ def init_db() -> None:
         init_discovery(conn)
 
     regroup_existing()
+    # Linking/copying legacy originals must never hold the schema writer lock.
+    from .summary_quality import recover_recordings
+    recover_recordings()
 
 def get_app_setting(key: str) -> dict | None:
     with connect() as conn:

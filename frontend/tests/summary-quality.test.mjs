@@ -80,6 +80,86 @@ test('unauthenticated admin section does not mount the snapshot panel or request
   }));
   assert.ok(view.getByRole('button', { name: 'Войти' }));
   assert.equal(view.queryByRole('region', { name: 'Снимки качества саммари' }), null);
+  assert.equal(view.queryByRole('link', { name: 'Скачать запись' }), null);
+});
+
+for (const [filename, size, formattedSize] of [
+  ['Совещание.wav', 1536, '1.5 КБ'],
+  ['Большая встреча.mp4', 2 * 1024 ** 3, '2 ГБ'],
+]) {
+  test(`original ${filename} uses a native authenticated download without a blob`, async () => {
+    const calls = [];
+    const saved = snapshot(1, { recording: { available: true, filename, size_bytes: size } });
+    mockApi(url => {
+      calls.push(url);
+      assert.ok(url === base || url === `${base}/1`, 'the recording must not be fetched into JavaScript');
+      return Response.json(url === base ? listing(1) : saved);
+    });
+    const originalObjectUrl = URL.createObjectURL;
+    let blobCalls = 0;
+    URL.createObjectURL = () => { blobCalls++; throw new Error('recordings must not use blob URLs'); };
+    try {
+      const view = render(React.createElement(SummaryQualityPanel));
+      const link = await view.findByRole('link', { name: 'Скачать запись' });
+      assert.equal(link.getAttribute('href'), `${base}/1/recording`);
+      assert.equal(new URL(link.href).origin, window.location.origin);
+      assert.equal(link.getAttribute('download'), '');
+      assert.ok(view.getByText(filename));
+      assert.match(link.parentElement.textContent, new RegExp(formattedSize.replace('.', '\\.')));
+      // JSDOM cannot perform browser downloads; cancel only the navigation.
+      link.addEventListener('click', event => event.preventDefault(), { once: true });
+      await act(async () => fireEvent.click(link));
+      assert.deepEqual(calls, [base, `${base}/1`]);
+      assert.equal(blobCalls, 0);
+      assert.equal(view.container.querySelector('audio,video'), null);
+    } finally { URL.createObjectURL = originalObjectUrl; }
+  });
+}
+
+test('a text transcript explains that no recording exists even if inconsistent file metadata arrives', async () => {
+  const saved = snapshot(1, { source_type: 'text', duration_seconds: null,
+    recording: { available: true, filename: 'Не показывать.mp4', size_bytes: 2048 } });
+  mockApi(url => Response.json(url === base ? listing(1) : saved));
+  const view = render(React.createElement(SummaryQualityPanel));
+  await view.findByText('Встреча создана из текста — исходной записи нет.');
+  assert.equal(view.queryByRole('link', { name: 'Скачать запись' }), null);
+  assert.equal(view.queryByText('Не показывать.mp4'), null);
+  assert.ok(view.getByRole('heading', { name: 'Протокол встречи 1' }));
+});
+
+for (const [kind, recording] of [
+  ['legacy response', undefined],
+  ['missing original', { available: false, filename: null, size_bytes: null }],
+]) {
+  test(`${kind} keeps the protocol visible and explains unavailable recording`, async () => {
+    mockApi(url => Response.json(url === base ? listing(1) : snapshot(1, { recording })));
+    const view = render(React.createElement(SummaryQualityPanel));
+    await view.findByText('Исходный файл для этого снимка недоступен.');
+    assert.equal(view.queryByRole('link', { name: 'Скачать запись' }), null);
+    assert.ok(view.getByRole('heading', { name: 'Протокол встречи 1' }));
+  });
+}
+
+test('recording filenames are plain text and cannot change the download destination', async () => {
+  const filename = '<img src=x onerror=alert(1)> ../../чужой файл.mp4';
+  mockApi(url => Response.json(url === base ? listing(1) : snapshot(1, {
+    recording: { available: true, filename, size_bytes: 1024 },
+  })));
+  const view = render(React.createElement(SummaryQualityPanel));
+  const link = await view.findByRole('link', { name: 'Скачать запись' });
+  assert.ok(view.getByText(filename));
+  assert.equal(link.getAttribute('href'), `${base}/1/recording`);
+  assert.equal(view.container.querySelector('img,script,iframe'), null);
+});
+
+test('an available recording with unknown name and size has a usable fallback without inventing zero bytes', async () => {
+  mockApi(url => Response.json(url === base ? listing(1) : snapshot(1, {
+    recording: { available: true, filename: null, size_bytes: null },
+  })));
+  const view = render(React.createElement(SummaryQualityPanel));
+  const link = await view.findByRole('link', { name: 'Скачать запись' });
+  assert.ok(view.getByText('Файл записи'));
+  assert.doesNotMatch(link.parentElement.textContent, /0 Б/);
 });
 
 test('empty history explains that collection begins with new successful generations after the update', async () => {
@@ -126,18 +206,44 @@ test('switching snapshots aborts the old detail request and ignores its late res
       return new Promise(resolve => { finishOld = resolve; });
     }
     newSignal = options.signal;
-    return Response.json(snapshot(2));
+    return Response.json(snapshot(2, {
+      recording: { available: true, filename: 'Новая запись.mp4', size_bytes: 2048 },
+    }));
   });
   const view = render(React.createElement(SummaryQualityPanel));
   await waitFor(() => assert.ok(finishOld));
   fireEvent.click(view.getByRole('button', { name: /^Снимок встречи 2/ }));
   await view.findByRole('heading', { name: 'Протокол встречи 2' });
   assert.equal(oldSignal.aborted, true);
-  await act(async () => finishOld(Response.json(snapshot(1))));
+  await act(async () => finishOld(Response.json(snapshot(1, {
+    recording: { available: true, filename: 'Старая запись.wav', size_bytes: 1024 },
+  }))));
   assert.equal(view.queryByRole('heading', { name: 'Протокол встречи 1' }), null);
+  assert.equal(view.getByRole('link', { name: 'Скачать запись' }).getAttribute('href'), `${base}/2/recording`);
+  assert.equal(view.queryByText('Старая запись.wav'), null);
   view.unmount();
   assert.equal(newSignal.aborted, true);
   assert.equal(listSignal.aborted, true);
+});
+
+test('the previous recording link disappears while another snapshot is loading', async () => {
+  let finish;
+  mockApi(url => {
+    if (url === base) return Response.json(listing(1, 2));
+    if (url === `${base}/1`) return Response.json(snapshot(1, {
+      recording: { available: true, filename: 'Первая запись.wav', size_bytes: 1024 },
+    }));
+    return new Promise(resolve => { finish = resolve; });
+  });
+  const view = render(React.createElement(SummaryQualityPanel));
+  await view.findByRole('link', { name: 'Скачать запись' });
+  fireEvent.click(view.getByRole('button', { name: /^Снимок встречи 2/ }));
+  await waitFor(() => assert.ok(finish));
+  assert.equal(view.queryByRole('link', { name: 'Скачать запись' }), null);
+  await act(async () => finish(Response.json(snapshot(2, {
+    recording: { available: true, filename: 'Вторая запись.wav', size_bytes: 2048 },
+  }))));
+  assert.equal(view.getByRole('link', { name: 'Скачать запись' }).getAttribute('href'), `${base}/2/recording`);
 });
 
 test('logging out unmounts the panel and aborts a pending private detail request', async () => {
@@ -215,14 +321,18 @@ test('both API reads expire the admin session on 401 without treating error JSON
 
 test('a denied refresh clears the previously loaded private content', async () => {
   let lists = 0;
-  mockApi(url => url !== base ? Response.json(snapshot(1)) : ++lists === 1 ? Response.json(listing(1))
+  mockApi(url => url !== base ? Response.json(snapshot(1, {
+    recording: { available: true, filename: 'Запись.wav', size_bytes: 1024 },
+  })) : ++lists === 1 ? Response.json(listing(1))
     : Response.json({ detail: 'Нужен вход администратора' }, { status: 401 }));
   const view = render(React.createElement(SummaryQualityPanel));
   await view.findByRole('heading', { name: 'Протокол встречи 1' });
+  assert.ok(view.getByRole('link', { name: 'Скачать запись' }));
   fireEvent.click(view.getByRole('button', { name: 'Обновить список' }));
   await view.findByText('Нужен вход администратора');
   assert.equal(view.queryByRole('heading', { name: 'Протокол встречи 1' }), null);
   assert.equal(view.queryByRole('navigation', { name: 'Снимки генераций' }), null);
+  assert.equal(view.queryByRole('link', { name: 'Скачать запись' }), null);
 });
 
 test('the shared document renderer escapes model HTML and does not enable external links or images', async () => {

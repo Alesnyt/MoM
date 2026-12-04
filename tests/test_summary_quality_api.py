@@ -5,6 +5,7 @@ import asyncio
 import json
 import time
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -21,7 +22,7 @@ API_KEY = "PROVIDER-KEY-SECRET"
 PROVIDER_URL = "https://provider-secret.invalid/private-endpoint"
 ITEM_FIELDS = {
     "id", "created_at", "title", "source_type", "duration_seconds", "model", "app_version",
-    "prompt_version", "context_tokens", "output_tokens", "summary_preview",
+    "prompt_version", "context_tokens", "output_tokens", "summary_preview", "recording",
 }
 
 
@@ -59,7 +60,8 @@ def installation(tmp_path, monkeypatch):
     client.close()
 
 
-def publish(installation, meeting_id="quality-meeting", *, owner=0, source_type="audio", summary=None, extra=None):
+def publish(installation, meeting_id="quality-meeting", *, owner=0, source_type="audio", summary=None, extra=None,
+            filename=FILENAME, recording: bytes | None = None):
     title = f"Результат {meeting_id}"
     result = complete_protocol({
         "title": title, "summary": summary or f"GENERATED-SUMMARY-{meeting_id}",
@@ -69,7 +71,9 @@ def publish(installation, meeting_id="quality-meeting", *, owner=0, source_type=
         "decision_sources": [{"decision": "GENERATED-DECISION: согласовать план", "turns": [1]}],
         **(extra or {}),
     })
-    store.create_meeting(meeting_id, title, FILENAME, installation.owners[owner]["id"])
+    store.create_meeting(meeting_id, title, filename, installation.owners[owner]["id"])
+    if recording is not None:
+        (config.UPLOAD_DIR / f"{meeting_id}{Path(filename).suffix.lower()}").write_bytes(recording)
     store.update_meeting(meeting_id, status="analyzing", transcript=TRANSCRIPT, duration_seconds=123.5,
                          transcript_segments={"source_type": source_type, "speakers": [], "segments": []})
     with config.model_settings_scope(), prompts.settings_scope():
@@ -124,6 +128,7 @@ def test_admin_gets_global_metadata_and_full_generated_document_without_source_d
         assert isinstance(item["app_version"], str) and item["app_version"]
         assert item["prompt_version"] == prompts.snapshot()["version"]
         assert item["context_tokens"] == 8192 and item["output_tokens"] == 1024
+        assert item["recording"] == {"available": False, "filename": None, "size_bytes": None}
     assert len(first["summary_preview"]) <= 240 < len(original["summary"])
     detail = client.get(f"{PATH}/{first['id']}")
     assert detail.status_code == 200 and detail.headers["cache-control"] == "no-store"

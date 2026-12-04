@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+import stat
 import threading
 import time
 from pathlib import Path
@@ -29,22 +30,28 @@ def _usage(path: Path):
     return shutil.disk_usage(path)
 
 
-def _dir_size(path: Path) -> int:
+def _dir_size(path: Path, *, seen: set[tuple[int, int]] | None = None) -> int:
     if not path.exists():
         return 0
     total = 0
     for item in path.rglob("*"):
-        if not item.is_file():
-            continue
         try:
-            total += item.stat().st_size
+            info = item.lstat()
         except OSError:
             continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        identity = (info.st_dev, info.st_ino)
+        if seen is not None:
+            if identity in seen:
+                continue
+            seen.add(identity)
+        total += info.st_size
     return total
 
 
 def _recordings_bytes() -> int:
-    paths = (config.UPLOAD_DIR, config.AUDIO_DIR)
+    paths = (config.UPLOAD_DIR, config.AUDIO_DIR, config.DATA_DIR / "summary_quality_recordings")
 
     def cached():
         if (_recordings_cache.get("paths") == paths
@@ -63,7 +70,10 @@ def _recordings_bytes() -> int:
             if value is not None:
                 return value
             generation = _generation
-        total = sum(_dir_size(path) for path in paths)
+        # The quality archive can retain a hard link to an uploaded original.
+        # Count that inode once while either or both names exist.
+        seen: set[tuple[int, int]] = set()
+        total = sum(_dir_size(path, seen=seen) for path in paths)
         with _cache_lock:
             if generation == _generation:
                 _recordings_cache.update(at=time.monotonic(), bytes=total, paths=paths)

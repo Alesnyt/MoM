@@ -224,24 +224,28 @@ def complete_protocol(meeting: dict, *, quality_metadata: dict | None = None, **
     user_id = meeting.get("user_id")
     if quality_metadata is None:
         quality_metadata = summary_quality.capture_metadata(meeting)
-    with store.connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        # Recheck cancellation under the same lock that publishes the result.
-        if control.pending(conn, meeting_id):
-            raise control.ProcessingStopped()
-        store.update_meeting(
-            meeting_id, connection=conn, **fields, status="done", error=None, progress=100,
-            status_message="Готово",
-        )
-        # Keep the generated version before any later user edit. Capture and
-        # retention commit with publication, never after a failed/rolled-back run.
-        summary_quality.record_snapshot(conn, meeting_id, quality_metadata)
-        # Publish and discard recovery state in the same transaction.
-        conn.execute("DELETE FROM protocol_checkpoints WHERE meeting_id=?", (meeting_id,))
-        conn.execute("DELETE FROM meeting_reprocessing_snapshot WHERE meeting_id=?", (meeting_id,))
-        # Rebuilding an older meeting (or finishing an older imported transcript)
-        # must not prune the result in the transaction that just published it.
-        removed = store.prune_user_meetings(user_id, connection=conn, protect_id=meeting_id) if user_id else []
+    try:
+        # Preparation/link/copy runs before the SQLite writer lock. Its per-key
+        # reservation lasts through commit so concurrent pruning cannot unlink it.
+        with summary_quality.prepare_recording(meeting_id) as recording:
+            with store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                # Recheck cancellation under the same lock that publishes the result.
+                if control.pending(conn, meeting_id):
+                    raise control.ProcessingStopped()
+                store.update_meeting(
+                    meeting_id, connection=conn, **fields, status="done", error=None, progress=100,
+                    status_message="Готово",
+                )
+                summary_quality.record_snapshot(conn, meeting_id, quality_metadata, recording=recording)
+                conn.execute("DELETE FROM protocol_checkpoints WHERE meeting_id=?", (meeting_id,))
+                conn.execute("DELETE FROM meeting_reprocessing_snapshot WHERE meeting_id=?", (meeting_id,))
+                removed = store.prune_user_meetings(user_id, connection=conn, protect_id=meeting_id) if user_id else []
+    finally:
+        try:
+            summary_quality.cleanup_recordings()
+        except Exception:
+            log.warning("Quality recording cleanup will be retried")
     try:
         retention.remove_pruned(removed)
     except Exception:

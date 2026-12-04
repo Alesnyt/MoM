@@ -62,6 +62,7 @@ def test_progress_writes_are_serialized(monkeypatch):
 
 @pytest.fixture
 def archive(tmp_path, monkeypatch):
+    monkeypatch.setattr(disk.config, 'DATA_DIR', tmp_path)
     for name in ('UPLOAD_DIR', 'AUDIO_DIR'):
         path = tmp_path / name
         path.mkdir()
@@ -74,7 +75,7 @@ def archive(tmp_path, monkeypatch):
 def test_parallel_monitoring_shares_one_scan(archive, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     scans = []
-    def scan(path):
+    def scan(path, *, seen=None):
         scans.append(path)
         entered.set()
         assert release.wait(3)
@@ -87,29 +88,29 @@ def test_parallel_monitoring_shares_one_scan(archive, monkeypatch):
             others = [pool.submit(disk._recordings_bytes) for _ in range(5)]
         finally:
             release.set()
-        assert [f.result(timeout=2) for f in [first, *others]] == [10] * 6
-    assert len(scans) == 2  # One pass per directory, including cached zero sizes.
+        assert [f.result(timeout=2) for f in [first, *others]] == [15] * 6
+    assert len(scans) == 3  # One pass per directory, including cached zero sizes.
 
 
 def test_invalidation_during_scan_cannot_republish_stale_cache(archive, monkeypatch):
     scans = []
-    def scan(path):
+    def scan(path, *, seen=None):
         scans.append(path)
         if len(scans) == 1:
             # A concurrent file mutation must not block behind the scan lock.
             disk.invalidate_recordings()
         return len(scans)
     monkeypatch.setattr(disk, '_dir_size', scan)
-    assert disk._recordings_bytes() == 3
-    assert disk._recordings_bytes() == 7
-    assert disk._recordings_bytes() == 7
-    assert len(scans) == 4
+    assert disk._recordings_bytes() == 6
+    assert disk._recordings_bytes() == 15
+    assert disk._recordings_bytes() == 15
+    assert len(scans) == 6
 
 
 def test_cache_ttl_starts_after_scan_and_keys_directories(archive, monkeypatch, tmp_path):
     clock = [100.]
     scans = []
-    def scan(path):
+    def scan(path, *, seen=None):
         scans.append(path)
         clock[0] += 20
         return 0
@@ -117,13 +118,13 @@ def test_cache_ttl_starts_after_scan_and_keys_directories(archive, monkeypatch, 
     monkeypatch.setattr(disk, '_dir_size', scan)
     assert disk._recordings_bytes() == 0
     clock[0] += 29
-    assert disk._recordings_bytes() == 0 and len(scans) == 2
+    assert disk._recordings_bytes() == 0 and len(scans) == 3
     clock[0] += 1
     disk._recordings_bytes()
-    assert len(scans) == 4
+    assert len(scans) == 6
     monkeypatch.setattr(disk.config, 'UPLOAD_DIR', tmp_path / 'other')
     disk._recordings_bytes()
-    assert len(scans) == 6
+    assert len(scans) == 9
 
 
 def test_archive_deletion_invalidates_sizes_immediately(archive):

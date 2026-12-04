@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ApiError, getSummaryQuality, getSummaryQualitySnapshot } from "./api";
-import { formatDate } from "./format";
+import { formatBytes, formatDate } from "./format";
 import { Minutes } from "./meeting";
 import { isProtocolResult } from "./protocol";
 import type { SummaryQualityList, SummaryQualitySnapshot } from "./types";
@@ -144,11 +144,36 @@ function SnapshotMetadata({ snapshot }: { snapshot: SummaryQualitySnapshot }) {
       <div><dt>Модель</dt><dd>{snapshot.model}</dd></div>
       <div><dt>Версии</dt><dd>MoM {snapshot.app_version} · промпт {snapshot.prompt_version}</dd></div>
     </dl>
+    <SnapshotRecording snapshot={snapshot} />
     <details>
       <summary>Параметры генерации</summary>
       <p>Контекст: {snapshot.context_tokens.toLocaleString("ru-RU")} токенов ·
         лимит ответа: {snapshot.output_tokens.toLocaleString("ru-RU")} токенов ·
-        источник: {snapshot.source_type === "text" ? "текст" : "аудиозапись"}.</p>
+        источник: {snapshot.source_type === "text" ? "текст" : "аудио/видеозапись"}.</p>
     </details>
+  </div>;
+}
+
+function SnapshotRecording({ snapshot }: { snapshot: SummaryQualitySnapshot }) {
+  const recording = snapshot.recording;
+  const available = snapshot.source_type === "audio" && recording?.available === true;
+  const filename = typeof recording?.filename === "string" && recording.filename.trim()
+    ? recording.filename : "Файл записи";
+  const size = typeof recording?.size_bytes === "number" && Number.isFinite(recording.size_bytes)
+    && recording.size_bytes >= 0 ? formatBytes(recording.size_bytes) : null;
+
+  return <div className="summary-quality-recording">
+    <div className="summary-quality-recording-info">
+      <p className="summary-quality-recording-label">Исходная запись</p>
+      {available ? <p className="summary-quality-recording-name">{filename}
+        {size && <span className="summary-quality-recording-size"> · {size}</span>}
+      </p> : <p className="summary-quality-recording-note">
+        {snapshot.source_type === "text"
+          ? "Встреча создана из текста — исходной записи нет."
+          : "Исходный файл для этого снимка недоступен."}
+      </p>}
+    </div>
+    {available && <a className="ghost summary-quality-download"
+      href={`/api/admin/summary-quality/${snapshot.id}/recording`} download>Скачать запись</a>}
   </div>;
 }

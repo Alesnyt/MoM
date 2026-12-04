@@ -1083,6 +1083,14 @@ select.title-input {
 .summary-quality-metadata details { color: var(--muted); font-size: 13px; }
 .summary-quality-metadata summary { cursor: pointer; }
 .summary-quality-metadata details p { margin: 8px 0 0; line-height: 1.5; }
+.summary-quality-recording { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 12px 0; padding-top: 12px; border-top: 1px solid var(--line); }
+.summary-quality-recording-info { flex: 1 1 220px; min-width: 0; }
+.summary-quality-recording-label { color: var(--muted); font-size: 12px; margin: 0 0 4px; }
+.summary-quality-recording-name { margin: 0; font-size: 14px; line-height: 1.5; }
+.summary-quality-recording-size { color: var(--muted); white-space: nowrap; }
+.summary-quality-recording-note { color: var(--muted); font-size: 13px; line-height: 1.5; margin: 0; }
+.summary-quality-download { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; text-decoration: none; white-space: nowrap; font-size: 14px; }
+.summary-quality-download:hover { background: var(--hover); }
 
 @media (max-width: 1150px) {
   .summary-quality-toolbar { flex-direction: column; }

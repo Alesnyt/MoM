@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from . import directory_search, protocol_editor, remote_asr, request_origin, processing_readiness, summary_quality
 from .request_limits import RequestLimitsMiddleware
+from .recording_response import RecordingResponse
 from pydantic import ValidationError
 from .api_schemas import (
     SettingsIn,
@@ -626,6 +627,24 @@ def admin_summary_quality_detail(snapshot_id: int, response: Response,
         raise HTTPException(404, "Саммари не найдено: оно могло быть вытеснено новыми результатами.",
                             headers={"Cache-Control": "no-store"})
     return snapshot
+
+
+@app.api_route("/api/admin/summary-quality/{snapshot_id}/recording", methods=["GET", "HEAD"])
+def admin_summary_quality_recording(snapshot_id: int, request: Request,
+                                    _admin: dict = Depends(require_admin)) -> Response:
+    recording = summary_quality.open_recording(snapshot_id)
+    if recording is None:
+        raise HTTPException(404, "Исходная запись недоступна: она могла быть удалена вместе со снимком.",
+                            headers={"Cache-Control": "no-store"})
+    try:
+        return RecordingResponse(
+            recording.stream, filename=recording.filename, size_bytes=recording.size_bytes,
+            range_header=request.headers.get("range") if request.method == "GET" else None,
+            if_range=request.headers.get("if-range"),
+        )
+    except BaseException:
+        recording.stream.close()
+        raise
 
 
 @app.get("/api/admin/diagnostics/export")

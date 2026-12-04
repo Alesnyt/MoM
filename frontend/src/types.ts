@@ -66,6 +66,11 @@ export type SummaryQualityItem = {
   context_tokens: number;
   output_tokens: number;
   summary_preview: string;
+  recording?: {
+    available: boolean;
+    filename: string | null;
+    size_bytes: number | null;
+  };
 };
 
 export type SummaryQualityList = { limit: 30; items: SummaryQualityItem[] };

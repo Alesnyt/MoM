@@ -5,6 +5,7 @@ from contextlib import closing
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -13,7 +14,7 @@ from pathlib import Path
 
 from . import config
 
-SNAPSHOT_DIRS = ("uploads", "audio", "exports")
+SNAPSHOT_DIRS = ("uploads", "audio", "exports", "summary_quality_recordings")
 REQUIRED_TABLES = ("meetings", "users", "sessions")
 
 
@@ -138,6 +139,7 @@ def _verify_snapshot(path: Path, calculated: dict[str, str] | None = None) -> di
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         result["missing_tables"] = [name for name in REQUIRED_TABLES if name not in tables]
         originals = []
+        quality_recordings = []
         if "meetings" in tables:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(meetings)")}
             source = "json_extract(segments_json, '$.source_type')" if "segments_json" in columns else "NULL"
@@ -145,6 +147,12 @@ def _verify_snapshot(path: Path, calculated: dict[str, str] | None = None) -> di
             result["meetings"] = len(meetings)
             originals = [meeting_id for meeting_id, filename, kind in meetings
                          if kind != "text" and Path(filename).suffix.lower() not in {".txt", ".md", ".srt", ".vtt"}]
+        if "summary_quality" in tables:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(summary_quality)")}
+            if {"recording_key", "recording_size_bytes"} <= columns:
+                quality_recordings = conn.execute(
+                    "SELECT id, recording_key, recording_size_bytes FROM summary_quality WHERE recording_key IS NOT NULL",
+                ).fetchall()
     except sqlite3.DatabaseError as exc:
         return {**result, "integrity": str(exc)}
     finally:
@@ -154,6 +162,15 @@ def _verify_snapshot(path: Path, calculated: dict[str, str] | None = None) -> di
         files = calculated if calculated is not None else _checksums(folder)
         uploads = {Path(name).stem for name in files if Path(name).parent == Path("uploads")}
         errors.extend(f"Нет оригинала встречи {meeting_id}" for meeting_id in originals if meeting_id not in uploads)
+        for snapshot_id, key, size in quality_recordings:
+            if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
+                errors.append(f"Некорректная ссылка на запись саммари {snapshot_id}")
+                continue
+            relative = f"summary_quality_recordings/{key}.bin"
+            if relative not in files:
+                errors.append(f"Нет записи саммари {snapshot_id}")
+            elif type(size) is not int or size < 0 or (folder / relative).stat().st_size != size:
+                errors.append(f"Неверный размер записи саммари {snapshot_id}")
         manifest = json.loads((folder / "manifest.json").read_text())
         expected = manifest.get("sha256")
         if expected is not None:
