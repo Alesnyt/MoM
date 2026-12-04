@@ -46,14 +46,22 @@ def public_snapshot() -> dict[str, Any]:
     data["chat_model"] = None
     data["asr_model"] = None
     data["denied_models"] = []
-    if model_unavailable:
+    # Admin diagnostics can include a private model ID, filesystem path or
+    # provider address. Public health messages come only from these states.
+    if data.get("connected"):
+        data["message"] = "Модель подключена"
+    elif model_unavailable:
         data["message"] = "Выбранная модель недоступна этому ключу"
     elif data.get("auth_rejected"):
         data["message"] = "Ключ не принят"
     elif data.get("rate_limited"):
         data["message"] = "Провайдер ограничил запросы. Повторите проверку позже."
-    elif data.get("configured") and not data.get("connected") and data.get("checked_at"):
+    elif data.get("checked_at"):
         data["message"] = "Нет связи с провайдером"
+    elif data.get("configured"):
+        data["message"] = "Подключение ещё не проверено"
+    else:
+        data["message"] = "Ключ не задан"
     return data
 
 

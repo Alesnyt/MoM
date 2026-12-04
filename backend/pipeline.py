@@ -175,6 +175,22 @@ def has_saved_transcript(meeting: dict) -> bool:
     return bool((meeting.get("transcript") or "").strip())
 
 
+def _complete_transcription(meeting_id: str, *, transcript: str, document: dict, language: str | None) -> None:
+    # A stop may commit after the last in-memory check while ASR's save waits
+    # for SQLite. Never expose review (and accept a new protocol run) before
+    # that older command has been acknowledged.
+    with store.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if control.pending(connection, meeting_id):
+            raise control.ProcessingStopped()
+        store.update_meeting(
+            meeting_id, connection=connection, transcript=transcript,
+            transcript_segments=document, language=language, status="review",
+            status_message="Расшифровка готова. Разметьте спикеров или соберите протокол.",
+            progress=100, error=None,
+        )
+
+
 async def process_meeting(meeting_id: str) -> None:
     settings = await run_sync(prompts.snapshot)
     with meeting_scope(meeting_id), config.model_settings_scope(), prompts.settings_scope(settings):
@@ -436,20 +452,16 @@ async def _process_meeting(meeting_id: str) -> None:
 
             step = "transcript_save"
             with stage_timer("transcript_save"):
-                await run_sync(store.update_meeting,
+                await run_sync(_complete_transcription,
                     meeting_id,
                     transcript=transcript,
-                    transcript_segments={
+                    document={
                         "speakers": voiced.get("speakers") or [],
                         "segments": voiced.get("segments") or [],
                         "note": voiced.get("note"),
                         "corporate_context": voiced.get("corporate_context"),
                     },
                     language=payload.get("language"),
-                    status="review",
-                    status_message="Расшифровка готова. Разметьте спикеров или соберите протокол.",
-                    progress=100,
-                    error=None,
                 )
             log.info("шаг: проверка спикеров")
             return

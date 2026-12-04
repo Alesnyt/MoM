@@ -151,17 +151,20 @@ async def _run_job(meeting_id: str) -> None:
                 await asyncio.sleep(delay)
                 delay = min(background.MAX_RETRY_SECONDS, delay * 2)
     finally:
-        control.release(meeting_id)
+        await background.run_sync(control.release, meeting_id)
         notify_work()
 
 
 def _finish_failed_job(meeting_id: str) -> None:
-    if control.is_stopped(meeting_id):
+    # A command must either be acknowledged here, or observe the terminal
+    # transition below. Otherwise a newly accepted restart can be stranded
+    # between the first acknowledgement and release of the failed worker.
+    with control.command_lock:
         control.finish(meeting_id)
-    meeting = store.get_meeting(meeting_id)
-    if meeting and meeting["status"] in {"extracting", "transcribing", "analyzing"}:
-        store.finish_processing_error(meeting_id, status_message="Обработка не удалась",
-                                      error="Временный сбой очереди. Повторите обработку встречи.")
+        with store.edit_meeting(meeting_id) as (connection, meeting):
+            if meeting and meeting["status"] in {"extracting", "transcribing", "analyzing"}:
+                store.finish_processing_error(meeting_id, connection=connection, status_message="Обработка не удалась",
+                                              error="Временный сбой очереди. Повторите обработку встречи.")
 
 
 async def _run_job_scoped(meeting_id: str) -> None:
@@ -179,8 +182,7 @@ async def _run_job_scoped(meeting_id: str) -> None:
                 error="Внутренняя ошибка очереди",
             )
     finally:
-        if control.is_stopped(meeting_id):
-            await background.run_sync(control.finish, meeting_id)
+        await background.run_sync(control.finish, meeting_id)
         meeting = await background.run_sync(store.get_meeting, meeting_id)
         if meeting and (meeting["status"] == "error" or (meeting["status"] == "done" and meeting.get("error"))):
             if meeting["status_message"] != "Остановлено":

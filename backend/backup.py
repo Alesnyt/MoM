@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -166,6 +167,37 @@ def _verify_snapshot(path: Path, calculated: dict[str, str] | None = None) -> di
     return result
 
 
+def _hold_restored_mail(stage: Path) -> bool:
+    """A snapshot cannot prove whether its queued messages were delivered later."""
+    with closing(sqlite3.connect(stage / "mom.db")) as conn, conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "protocol_mail" not in tables:
+            return False
+        meetings = conn.execute(
+            "SELECT DISTINCT meeting_id FROM protocol_mail WHERE state IN ('pending', 'sending')",
+        ).fetchall()
+        if not meetings:
+            return False
+        conn.execute(
+            "UPDATE protocol_mail SET state='unknown', subject='', body='' WHERE state IN ('pending', 'sending')",
+        )
+        conn.executemany(
+            "UPDATE meetings SET status_message=? WHERE id=? AND status='done'",
+            [("После восстановления проверьте доставку перед повторной отправкой.", meeting_id)
+             for meeting_id, in meetings],
+        )
+        if "protocol_mail_format" in tables:
+            conn.executemany("DELETE FROM protocol_mail_format WHERE meeting_id=?", meetings)
+    manifest_path = stage / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["mail_held_on_restore"] = len(meetings)
+    if "sha256" in manifest:
+        with (stage / "mom.db").open("rb") as stream:
+            manifest["sha256"]["mom.db"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    return True
+
+
 def restore_snapshot(source: Path, dest: Path) -> Path:
     source = source.expanduser().resolve()
     target = _outside_data(dest)
@@ -185,6 +217,8 @@ def restore_snapshot(source: Path, dest: Path) -> Path:
                 shutil.copy2(item, stage / name)
         if not verify_snapshot(stage)["ok"]:
             raise BackupError("Восстановленные файлы не прошли проверку")
+        if _hold_restored_mail(stage) and not verify_snapshot(stage)["ok"]:
+            raise BackupError("Восстановленная база не прошла проверку очереди писем")
         _lock_tree(stage)
         os.rename(stage, target)
     return target

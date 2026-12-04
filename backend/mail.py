@@ -227,7 +227,7 @@ def complete_protocol(meeting: dict, *, quality_metadata: dict | None = None, **
     with store.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         # Recheck cancellation under the same lock that publishes the result.
-        if control.is_stopped(meeting_id):
+        if control.pending(conn, meeting_id):
             raise control.ProcessingStopped()
         store.update_meeting(
             meeting_id, connection=conn, **fields, status="done", error=None, progress=100,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install OS packages, Python deps, frontend, and (optionally) Whisper model.
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$(dirname "$0")" && pwd -P)"
 cd "$ROOT"
 
 DOWNLOAD_MODEL=1
@@ -20,6 +20,20 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "systemd доступен только на Linux." >&2
+    exit 1
+  fi
+  case "$ROOT" in
+    /home|/home/*|/root|/root/*|/run/user|/run/user/*)
+      echo "Сервис mom.service использует ProtectHome=true и не сможет читать $ROOT." >&2
+      echo "Перенесите проект за пределы /home, /root и /run/user, например в /opt/MoM, и повторите установку." >&2
+      exit 1
+      ;;
+  esac
+fi
 
 log() { printf '\n==> %s\n' "$*"; }
 
@@ -217,10 +231,6 @@ PY
 fi
 
 if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
-  if [[ "$(uname -s)" != "Linux" ]]; then
-    echo "systemd доступен только на Linux." >&2
-    exit 1
-  fi
   unit_src="$ROOT/deploy/mom.service"
   unit_dst="/etc/systemd/system/mom.service"
   tmp="$(mktemp)"

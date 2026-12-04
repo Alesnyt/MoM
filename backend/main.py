@@ -1091,6 +1091,7 @@ def retry_meeting(
         meeting = _owned(row, user)
         if meeting["status"] not in {"error", "done"}:
             raise HTTPException(status_code=409, detail="Эта встреча ещё обрабатывается")
+        _check_processing_command(connection, meeting_id)
         manual = store.is_manual_protocol(meeting.get("result"))
         if mode == "asr" and (manual or meeting.get("source_type") == "text"):
             raise HTTPException(409, "Для этой встречи доступна пересборка по сохранённой расшифровке.")
@@ -1103,12 +1104,13 @@ def retry_meeting(
                 raise HTTPException(409, "Откройте актуальную версию протокола и подтвердите замену ручных правок.")
             if not (meeting.get("transcript") or "").strip():
                 raise HTTPException(409, "Для пересборки протокола нужна сохранённая расшифровка.")
-        if resume and not keys.snapshot()["connected"]:
-            status = keys.snapshot()
-            raise HTTPException(
-                status_code=400,
-                detail=status["message"] or "Сначала подключите ключ в разделе «Администрирование»",
-            )
+        if resume:
+            status = keys.public_snapshot()
+            if not status["connected"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=status["message"] or "Сначала подключите ключ в разделе «Администрирование»",
+                )
         if not resume:
             transcription = processing_readiness.transcription_status()
             if not transcription["ready"]:
@@ -1128,6 +1130,11 @@ def _check_mail_queue(connection: sqlite3.Connection, meeting_id: str) -> None:
     if connection.execute("SELECT 1 FROM protocol_mail WHERE meeting_id=? AND state IN ('pending','sending') LIMIT 1",
                           (meeting_id,)).fetchone():
         raise HTTPException(409, "Предыдущее письмо ещё в очереди. Дождитесь результата отправки.")
+
+
+def _check_processing_command(connection: sqlite3.Connection, meeting_id: str) -> None:
+    if store.processing_request(connection, meeting_id) is not None:
+        raise HTTPException(409, "Дождитесь завершения остановки или перезапуска встречи.")
 
 
 def _editable_protocol(meeting: dict, revision: str) -> None:
@@ -1171,12 +1178,13 @@ async def proofread_protocol(meeting_id: str, payload: protocol_editor.EditReque
 def start_protocol(meeting_id: str, payload: ProtocolIn | None = None, user: dict = Depends(require_user)) -> dict:
     with store.edit_meeting(meeting_id) as (connection, row):
         meeting = _owned(row, user)
+        _check_processing_command(connection, meeting_id)
         if meeting["status"] != "review":
             raise HTTPException(status_code=409, detail="Протокол собирается после готовой расшифровки")
         if not (meeting.get("transcript") or "").strip():
             raise HTTPException(status_code=409, detail="Нет расшифровки")
-        if not keys.snapshot()["connected"]:
-            status = keys.snapshot()
+        status = keys.public_snapshot()
+        if not status["connected"]:
             raise HTTPException(
                 status_code=400,
                 detail=status["message"] or "Сначала подключите ключ в разделе «Администрирование»",
@@ -1193,37 +1201,40 @@ def start_protocol(meeting_id: str, payload: ProtocolIn | None = None, user: dic
 def _halt_processing(meeting_id: str, user: dict, *, restart: bool) -> dict:
     from . import control
 
-    with store.edit_meeting(meeting_id) as (connection, row):
-        meeting = _owned(row, user)
-        if meeting["status"] not in store.ACTIVE_STATUSES:
-            raise HTTPException(status_code=409, detail="Эта встреча сейчас не обрабатывается")
-        needs_protocol = store.is_manual_protocol(meeting.get("result")) or meeting.get("source_type") == "text"
-        if restart and needs_protocol and not keys.snapshot()["connected"]:
-            status = keys.snapshot()
-            raise HTTPException(
-                status_code=400,
-                detail=status["message"] or "Сначала подключите ключ в разделе «Администрирование»",
-            )
-        if restart and not needs_protocol:
-            transcription = processing_readiness.transcription_status()
-            if not transcription["ready"]:
-                raise HTTPException(400, transcription["message"])
-        if meeting["status"] == "queued":
-            # No worker can claim this row until the transition commits. Applying
-            # queued requests here avoids cancellation flags leaking into a new job.
-            if restart:
-                store.queue_reprocessing(meeting, connection=connection)
+    with control.command_lock:
+        pending = False
+        with store.edit_meeting(meeting_id) as (connection, row):
+            meeting = _owned(row, user)
+            if meeting["status"] not in store.ACTIVE_STATUSES:
+                raise HTTPException(status_code=409, detail="Эта встреча сейчас не обрабатывается")
+            needs_protocol = store.is_manual_protocol(meeting.get("result")) or meeting.get("source_type") == "text"
+            if restart and needs_protocol:
+                status = keys.public_snapshot()
+                if not status["connected"]:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=status["message"] or "Сначала подключите ключ в разделе «Администрирование»",
+                    )
+            if restart and not needs_protocol:
+                transcription = processing_readiness.transcription_status()
+                if not transcription["ready"]:
+                    raise HTTPException(400, transcription["message"])
+            if meeting["status"] == "queued":
+                # No worker can claim this row until the transition commits.
+                store.apply_processing_request(connection, meeting, "restart" if restart else "stop")
             else:
-                store.finish_processing_error(meeting_id, connection=connection, status_message="Остановлено",
-                                              error="Обработка остановлена", progress=0)
-        else:
-            # A claimed job may not yet have reached control.bind_job. Its worker
-            # must acknowledge the stop; finishing here could requeue an owned job.
+                # A claimed job may not yet have reached control.bind_job. Save
+                # the command for that attempt before signalling its worker.
+                store.request_processing_action(connection, meeting_id, "restart" if restart else "stop")
+                store.update_meeting(
+                    meeting_id, connection=connection,
+                    status_message="Останавливаю, чтобы запустить заново…" if restart else "Останавливаю…",
+                )
+                pending = True
+        # A failed transaction must not leave an uncommitted command in memory.
+        # Publication checks the durable row during the short commit/signal gap.
+        if pending:
             control.request_stop(meeting_id, restart=restart)
-            store.update_meeting(
-                meeting_id, connection=connection,
-                status_message="Останавливаю, чтобы запустить заново…" if restart else "Останавливаю…",
-            )
     store.refresh_queue_messages()
     worker.notify_work()
     updated = store.get_meeting(meeting_id)
@@ -1289,6 +1300,7 @@ def _save_segments(
     if result is not None and not store.is_manual_protocol(result) and replace_from and replace_to:
         fields["result"] = replace_speaker_label(result, replace_from, replace_to)
     if rebuild:
+        _check_processing_command(connection, meeting_id)
         _check_mail_queue(connection, meeting_id)
         store.snapshot_for_reprocessing(meeting_id, connection=connection)
         fields["result"] = None

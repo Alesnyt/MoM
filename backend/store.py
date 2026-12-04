@@ -76,6 +76,8 @@ def init_db() -> None:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(meetings)").fetchall()}
         if "progress" not in columns:
             conn.execute("ALTER TABLE meetings ADD COLUMN progress INTEGER NOT NULL DEFAULT 0")
+        if "processing_attempt" not in columns:
+            conn.execute("ALTER TABLE meetings ADD COLUMN processing_attempt INTEGER NOT NULL DEFAULT 0")
         if "user_id" not in columns:
             conn.execute("ALTER TABLE meetings ADD COLUMN user_id TEXT")
         if "queued_at" not in columns:
@@ -106,6 +108,11 @@ def init_db() -> None:
             transcript TEXT,
             segments_json TEXT,
             result_json TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS processing_requests (
+            meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+            action TEXT NOT NULL CHECK(action IN ('stop', 'restart')),
+            attempt INTEGER NOT NULL
         )""")
         conn.execute(
             """
@@ -376,6 +383,7 @@ def queue_reprocessing(meeting: dict, *, connection: sqlite3.Connection | None =
             status_message="Продолжаю с готовой расшифровки" if keep else "Повторная обработка в очереди",
             progress=88 if keep else 0, queued_at=utc_now(),
         )
+        conn.execute("DELETE FROM processing_requests WHERE meeting_id=?", (meeting["id"],))
 
 
 def finish_processing_error(meeting_id: str, *, status_message: str, error: str,
@@ -497,11 +505,15 @@ def prune_user_meetings(user_id: str, *, connection: sqlite3.Connection | None =
             return []
         expired = conn.execute(
             """SELECT id, title FROM (
-                   SELECT id, title, status FROM meetings WHERE user_id = ? AND status IN ('done', 'error')
+                   SELECT id, title, status, processing_attempt FROM meetings
+                   WHERE user_id = ? AND status IN ('done', 'error')
                    ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END,
                             created_at DESC, rowid DESC LIMIT -1 OFFSET ?
-               ) AS expired WHERE status = 'error' OR NOT EXISTS (
+               ) AS expired WHERE (status = 'error' OR NOT EXISTS (
                    SELECT 1 FROM protocol_mail WHERE meeting_id = expired.id AND state IN ('pending', 'sending')
+               )) AND NOT EXISTS (
+                   SELECT 1 FROM processing_requests
+                   WHERE meeting_id=expired.id AND attempt=expired.processing_attempt
                )""",
             (user_id, protect_id, max(1, int(user["archive_limit"]))),
         ).fetchall()
@@ -675,6 +687,7 @@ def claim_next_meeting(max_jobs: int, *, exclude_ids: tuple[str, ...] = ()) -> s
             """
             UPDATE meetings
             SET status = 'extracting',
+                processing_attempt = processing_attempt + 1,
                 status_message = 'Начинаю обработку',
                 progress = 1,
                 error = NULL
@@ -685,6 +698,7 @@ def claim_next_meeting(max_jobs: int, *, exclude_ids: tuple[str, ...] = ()) -> s
         if cursor.rowcount != 1:
             conn.execute("COMMIT")
             return None
+        conn.execute("DELETE FROM processing_requests WHERE meeting_id=?", (chosen,))
         conn.execute("COMMIT")
         record_timing("queue_wait", _seconds_since(selected["entered"]))
         return chosen
@@ -699,8 +713,61 @@ def claim_next_meeting(max_jobs: int, *, exclude_ids: tuple[str, ...] = ()) -> s
         restrict_path(DB_PATH, stat.S_IRUSR | stat.S_IWUSR)
 
 
+def request_processing_action(connection: sqlite3.Connection, meeting_id: str, action: str) -> None:
+    """Persist the latest command for the currently claimed processing attempt."""
+    if action not in {"stop", "restart"}:
+        raise ValueError("Unknown processing action")
+    connection.execute(
+        """INSERT INTO processing_requests (meeting_id, action, attempt)
+           SELECT id, ?, processing_attempt FROM meetings WHERE id=?
+           ON CONFLICT(meeting_id) DO UPDATE SET action=excluded.action, attempt=excluded.attempt""",
+        (action, meeting_id),
+    )
+
+
+def processing_request(connection: sqlite3.Connection, meeting_id: str) -> str | None:
+    row = connection.execute(
+        """SELECT action FROM processing_requests JOIN meetings
+           ON meetings.id=meeting_id AND meetings.processing_attempt=attempt
+           WHERE meeting_id=?""", (meeting_id,),
+    ).fetchone()
+    return row["action"] if row else None
+
+
+def apply_processing_request(connection: sqlite3.Connection, meeting: dict, action: str) -> None:
+    """Acknowledge a command and its row transition in one writer transaction."""
+    meeting_id = meeting["id"]
+    if action == "restart":
+        queue_reprocessing(meeting, connection=connection)
+    elif action == "stop":
+        if meeting["status"] == "done":
+            # An error path can already have restored the last good snapshot
+            # before this acknowledgement. Never downgrade that publication.
+            update_meeting(meeting_id, connection=connection, status_message="Остановлено",
+                           error="Обработка остановлена", progress=100)
+        else:
+            finish_processing_error(meeting_id, connection=connection, status_message="Остановлено",
+                                    error="Обработка остановлена", progress=0)
+    else:
+        raise ValueError("Unknown processing action")
+    connection.execute("DELETE FROM processing_requests WHERE meeting_id=?", (meeting_id,))
+
+
 def requeue_interrupted_meetings() -> int:
     with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        commands = conn.execute(
+            """SELECT meetings.*, processing_requests.action AS processing_action
+               FROM meetings JOIN processing_requests ON meetings.id=meeting_id
+               AND meetings.processing_attempt=attempt""",
+        ).fetchall()
+        restarted = 0
+        for row in commands:
+            action = row["processing_action"]
+            apply_processing_request(conn, _serialize(row), action)
+            restarted += action == "restart"
+        # Commands from an earlier attempt cannot apply to a newer generation.
+        conn.execute("DELETE FROM processing_requests")
         cursor = conn.execute(
             """
             UPDATE meetings
@@ -711,7 +778,7 @@ def requeue_interrupted_meetings() -> int:
             WHERE status IN ('extracting', 'transcribing', 'analyzing')
             """
         )
-        count = cursor.rowcount
+        count = cursor.rowcount + restarted
     refresh_queue_messages()
     return count
 
@@ -820,6 +887,8 @@ def retry_recording_cleanup(meeting_id: str, error: str) -> None:
 
 def _serialize(row: sqlite3.Row, *, body: bool = True) -> dict[str, Any]:
     data = dict(row)
+    data.pop("processing_attempt", None)
+    data.pop("processing_action", None)
     raw = data.pop("result_json", None)
     raw_segments = data.pop("segments_json", None)
     raw_calendar = data.pop("calendar_json", None)
